@@ -80,14 +80,33 @@
     nil)
 )
 
+;;; Administrator-provisioned exact path attestations in local HKLM. Approve
+;;; only stable machine-local volumes with protected, reparse-free ancestry.
+;;; Deployment must prevent drive remapping and link substitution during use.
+(defun MC:--approved-path-p (path / p tail answer)
+  (if (and (MC:--str-p path) (>= (strlen path) 3))
+    (progn
+      (setq p (strcase (vl-string-translate "/" "\\" path)))
+      (if (and (<= 65 (ascii p)) (<= (ascii p) 90) (= (substr p 2 2) ":\\"))
+        (progn
+          (if (and (> (strlen p) 3) (= (substr p (strlen p)) "\\"))
+            (setq p (substr p 1 (1- (strlen p)))))
+          (setq tail (substr p 4))
+          (if (or (= (strlen path) 3) (MC:--relfile-ok-p tail nil))
+            (progn
+              (setq answer (vl-catch-all-apply 'vl-registry-read
+                (list "HKEY_LOCAL_MACHINE\\SOFTWARE\\Material_Converter\\LocalPaths" p)))
+              (and (not (vl-catch-all-error-p answer)) (equal answer "local"))))))))
+)
+
 (defun MC:--file-exists-p (path / sz)
-  (if path
+  (if (MC:--approved-path-p path)
     (if (setq sz (vl-file-size path)) T nil)
     nil)
 )
 
 (defun MC:--dir-exists-p (path)
-  (if path (if (vl-file-directory-p path) T nil) nil)
+  (if (MC:--approved-path-p path) (if (vl-file-directory-p path) T nil) nil)
 )
 
 ;;; Permitted key names: letters, digits, underscore; first char letter or '_'.
@@ -193,6 +212,8 @@
   (setq lp *MC:load-path*)
   (setq pr *MC:project-root*)
   (cond
+    ((and lp (not (equal lp "")) (not (MC:--approved-path-p lp)))
+     (cons nil "Explicit load path lacks local path approval."))
     ((and lp (eq (type lp) 'STR) (/= (MC:--trim lp) ""))
      (setq root (if (MC:--dir-exists-p lp)
                   (MC:--dir-with-sep lp)
@@ -200,6 +221,8 @@
      (if (MC:--root-looks-valid-p root)
        (cons root nil)
        (cons nil (strcat "*MC:load-path* does not point to a valid Material_Converter project root (Database/reference_schema.txt not found): " (if root root lp)))))
+    ((and pr (not (equal pr "")) (not (MC:--approved-path-p pr)))
+     (cons nil "Explicit project root lacks local path approval."))
     ((and pr (eq (type pr) 'STR) (/= (MC:--trim pr) ""))
      (setq root (MC:--dir-with-sep (MC:--trim pr)))
      (if (MC:--root-looks-valid-p root)
@@ -320,8 +343,6 @@
           (if (MC:--record-like-p t1)
             (setq errs (cons (strcat "line " (itoa lineno) ": record-like line containing '|' outside a designated record section") errs))
             (setq warns (cons (strcat "line " (itoa lineno) ": content before first section ignored") warns))))
-         ((MC:--record-like-p t1)
-          (setq errs (cons (strcat "line " (itoa lineno) ": record-like line containing '|' outside a designated record section") errs)))
          ((member cur-name record-sections)
           (setq fields (mapcar 'MC:--trim (MC:--split t1 "|")))
           (setq exp (cdr (assoc cur-name expected-counts)))
@@ -330,6 +351,8 @@
             (setq errs (cons (strcat "line " (itoa lineno) ": record in [" cur-name "] has "
                                      (itoa got) " fields, expected " (itoa exp)) errs))
             (setq cur-rec (cons (list fields lineno) cur-rec))))
+         ((MC:--record-like-p t1)
+          (setq errs (cons (strcat "line " (itoa lineno) ": record-like line containing '|' outside a designated record section") errs)))
          ((setq kv (MC:--kv-pair t1))
           (if (eq (car kv) 'error)
             (setq errs (cons (strcat "line " (itoa lineno) ": " (cdr kv)) errs))
@@ -365,6 +388,1345 @@
 )
 
 ;;; ---------------------------------------------------------------------------
+;;; SECTION 3B - M03 semantic configuration validation
+;;; ---------------------------------------------------------------------------
+;;; Validates the raw M02 parse result against the specifications documented in
+;;; Database/README.txt and the configuration file headers. Structure is M02's
+;;; responsibility; M03 checks meaning (versions, data classes, enums, ranges,
+;;; identifiers, timestamps, cross references). Invalid entries are reported,
+;;; never repaired. No DWG is read and no file hash is calculated here.
+
+;;; Generic validation helpers (AutoLISP only; no STRINGP).
+(defun MC:--str-p (v)
+  (eq (type v) 'STR)
+)
+
+(defun MC:--mk-result (errs warns details)
+  (list (cons 'status (if errs "error" "ok"))
+        (cons 'errors errs)
+        (cons 'warnings warns)
+        (cons 'details details))
+)
+
+(defun MC:--sect-find (sections name)
+  (MC:--section-find-list sections name)
+)
+
+(defun MC:--sect-val (sec key / e)
+  (if sec
+    (progn
+      (setq e (assoc key (cdr (assoc 'kv sec))))
+      (if e (cadr e) nil))
+    nil)
+)
+
+(defun MC:--sect-has-p (sec key)
+  (if sec (if (assoc key (cdr (assoc 'kv sec))) T nil) nil)
+)
+
+(defun MC:--sect-prefixed (sections prefix / n out nm s)
+  (setq n (strlen prefix))
+  (setq out nil)
+  (foreach s sections
+    (setq nm (cdr (assoc 'name s)))
+    (if (and (>= (strlen nm) n) (= (substr nm 1 n) prefix))
+      (setq out (cons s out))))
+  (reverse out)
+)
+
+(defun MC:--digits-p (s / i n ok c)
+  (if (MC:--str-p s)
+    (progn
+      (setq n (strlen s))
+      (setq ok (if (> n 0) T nil))
+      (setq i 0)
+      (while (and ok (< i n))
+        (setq i (1+ i))
+        (setq c (ascii (substr s i 1)))
+        (if (or (< c 48) (> c 57)) (setq ok nil)))
+      (if ok T nil))
+    nil)
+)
+
+(defun MC:--int-value (s / neg d i n ok dig)
+  (cond
+    ((not (MC:--str-p s)) nil)
+    ((= s "") nil)
+    (T
+     (if (= (substr s 1 1) "-")
+       (progn (setq neg T) (setq d (substr s 2)))
+       (setq d s))
+     (if (MC:--digits-p d)
+       (progn
+         (setq i 0 n 0 ok T)
+         (while (and ok (< i (strlen d)))
+           (setq i (1+ i))
+           (setq dig (- (ascii (substr d i 1)) 48))
+           ;; Check the signed prefix and final digit before multiplying.
+           (if (if neg
+                 (or (< n -214748364) (and (= n -214748364) (> dig 8)))
+                 (or (> n 214748364) (and (= n 214748364) (> dig 7))))
+             (setq ok nil)
+             (setq n (if neg (- (* n 10) dig) (+ (* n 10) dig)))))
+         (if ok n nil))
+       nil)))
+)
+
+(defun MC:--int-in-p (v lo hi / n)
+  (setq n (MC:--int-value v))
+  (if n
+    (if (and (>= n lo) (if hi (<= n hi) T)) n nil)
+    nil)
+)
+
+(defun MC:--bool-ok-p (v)
+  (if (member v '("on" "off")) T nil)
+)
+
+(defun MC:--enum-ok-p (v lst)
+  (if (member v lst) T nil)
+)
+
+(defun MC:--ident-ok-p (v / i n ok c)
+  (if (MC:--str-p v)
+    (progn
+      (setq n (strlen v) i 0 ok (if (> n 0) T nil))
+      (while (and ok (< i n))
+        (setq i (1+ i))
+        (setq c (ascii (substr v i 1)))
+        (if (or (and (>= c 97) (<= c 122))
+                (and (>= c 65) (<= c 90))
+                (and (>= c 48) (<= c 57))
+                (= c 95))
+          nil
+          (setq ok nil)))
+      (if ok T nil))
+    nil)
+)
+
+(defun MC:--pair-id-ok-p (v / i n ok c)
+  (if (MC:--str-p v)
+    (progn
+      (setq n (strlen v) i 0 ok (if (> n 0) T nil))
+      (while (and ok (< i n))
+        (setq i (1+ i))
+        (setq c (ascii (substr v i 1)))
+        (if (or (and (>= c 97) (<= c 122))
+                (and (>= c 65) (<= c 90))
+                (and (>= c 48) (<= c 57))
+                (= c 45))
+          nil
+          (setq ok nil)))
+      (if ok T nil))
+    nil)
+)
+
+(defun MC:--sha256-ok-p (v / i ok c)
+  (cond
+    ((null v) nil)
+    ((= v "-") T)
+    ((= (strlen v) 64)
+     (setq i 0 ok T)
+     (while (and ok (< i 64))
+       (setq i (1+ i))
+       (setq c (ascii (substr v i 1)))
+       (if (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102)))
+         nil
+         (setq ok nil)))
+     (if ok T nil))
+    (T nil))
+)
+
+(defun MC:--timestamp-ok-p (v sep utc / ok n base y m d dim)
+  (if (MC:--str-p v)
+    (progn
+      (setq n (strlen v))
+      (setq ok (if utc (= n 20) (= n 19)))
+      (if ok
+        (progn
+          (setq base (if utc (substr v 1 19) v))
+          (if (and (MC:--digits-p (substr base 1 4))
+                   (= (substr base 5 1) "-")
+                   (MC:--digits-p (substr base 6 2))
+                   (= (substr base 8 1) "-")
+                   (MC:--digits-p (substr base 9 2))
+                   (= (substr base 11 1) sep)
+                   (MC:--digits-p (substr base 12 2))
+                   (= (substr base 14 1) ":")
+                   (MC:--digits-p (substr base 15 2))
+                   (= (substr base 17 1) ":")
+                   (MC:--digits-p (substr base 18 2)))
+            (progn
+              (if utc (if (/= (substr v 20 1) "Z") (setq ok nil)))
+              (setq y (atoi (substr base 1 4)))
+              (setq m (atoi (substr base 6 2)))
+              (if (< y 1) (setq ok nil))
+              (if (or (< m 1) (> m 12)) (setq ok nil))
+              (if ok
+                (progn
+                  (setq dim
+                    (cond
+                      ((= m 2)
+                       (if (and (= (rem y 4) 0)
+                                (or (/= (rem y 100) 0) (= (rem y 400) 0)))
+                         29 28))
+                      ((member m '(4 6 9 11)) 30)
+                      (T 31)))
+                  (setq d (atoi (substr base 9 2)))
+                  (if (or (< d 1) (> d dim)) (setq ok nil))))
+              (if (> (atoi (substr base 12 2)) 23) (setq ok nil))
+              (if (> (atoi (substr base 15 2)) 59) (setq ok nil))
+              (if (> (atoi (substr base 18 2)) 59) (setq ok nil)))
+            (setq ok nil))))
+      (if ok T nil))
+    nil)
+)
+
+;;; Lexical checks only. Junctions and symbolic links are not resolved.
+(defun MC:--relfile-ok-p (v wildcards / nv segs seg i n c ok lastc stem)
+  (if (MC:--str-p v)
+    (if (= (MC:--trim v) "")
+      nil
+      (progn
+        (setq ok T)
+        (if (vl-string-search ":" v 0) (setq ok nil))
+        (setq c (ascii (substr v 1 1)))
+        (if (or (= c 47) (= c 92)) (setq ok nil))
+        (if ok
+          (progn
+            (setq nv (vl-string-translate "\\" "/" v))
+            (setq segs (MC:--split nv "/"))
+            (foreach seg segs
+              (if ok
+                (progn
+                  (if (or (= seg "") (= seg ".") (= seg "..")) (setq ok nil))
+                  (if ok
+                    (progn
+                      ;; Windows also reserves device stems before extensions.
+                      (setq stem (strcase (vl-string-right-trim " " (car (MC:--split seg ".")))))
+                      (if (or (member stem '("CON" "PRN" "AUX" "NUL" "CONIN$" "CONOUT$" "CLOCK$"))
+                              (and (= (strlen stem) 4)
+                                   (member (substr stem 1 3) '("COM" "LPT"))
+                                   (member (ascii (substr stem 4 1))
+                                           '(49 50 51 52 53 54 55 56 57 185 178 179))))
+                        (setq ok nil))
+                      (setq n (strlen seg))
+                      (setq lastc (ascii (substr seg n 1)))
+                      (if (or (= lastc 46) (= lastc 32)) (setq ok nil))
+                      (setq i 0)
+                      (while (and ok (< i n))
+                        (setq i (1+ i))
+                        (setq c (ascii (substr seg i 1)))
+                        (if (or (< c 32) (= c 34) (= c 60) (= c 62) (= c 124))
+                          (setq ok nil))
+                        (if (and (or (= c 42) (= c 63)) (not wildcards))
+                          (setq ok nil))))))))))
+        (if ok T nil)))
+    nil)
+)
+
+(defun MC:--req-keys-errors (sec label keys / errs k v)
+  (setq errs nil)
+  (foreach k keys
+    (setq v (MC:--sect-val sec k))
+    (if (or (null v) (= (MC:--trim v) ""))
+      (setq errs (cons (strcat label ": missing required key '" k "'") errs))))
+  (reverse errs)
+)
+
+(defun MC:--semantic-meta-errors (cfg label expected-class req-keys / sec errs k v)
+  (setq sec (MC:--sect-find (cdr (assoc 'sections cfg)) "meta"))
+  (setq errs nil)
+  (cond
+    ((null sec)
+     (setq errs (list (strcat label ": missing [meta] section"))))
+    (T
+     (if (/= (MC:--sect-val sec "format_version") "1")
+       (setq errs (cons (strcat label ": unsupported or missing [meta] format_version (only 1 is supported)") errs)))
+     (if (/= (MC:--sect-val sec "data_class") expected-class)
+       (setq errs (cons (strcat label ": [meta] data_class must be '" expected-class "'") errs)))
+     (foreach k req-keys
+       (setq v (MC:--sect-val sec k))
+       (if (or (null v) (= (MC:--trim v) ""))
+         (setq errs (cons (strcat label ": missing required [meta] key '" k "'") errs))))))
+  errs
+)
+
+(defun MC:--extra-field-p (key)
+  (and (MC:--str-p key) (> (strlen key) 6)
+       (= (substr key 1 6) "extra_")
+       (= key (MC:--lower key))
+       (MC:--ident-ok-p (substr key 7)))
+)
+
+;;; M02 normalizes section/key names and rejects duplicates. Inspect only
+;;; key/value entries here, never the positional records in [pairs] or [files].
+(defun MC:--unknown-key-warnings (secs kind / sec name keys columns e k warns)
+  (foreach sec secs
+    (setq name (cdr (assoc 'name sec)))
+    (setq columns (and (eq kind 'schema) (equal (vl-string-search "columns:" name) 0)))
+    (setq keys
+      (cond
+        ((= name "meta")
+         (append '("format_version" "data_class" "description")
+           (cond
+             ((eq kind 'schema) '("schema_id" "status"))
+             ((eq kind 'pairs) '("origin"))
+             ((eq kind 'rules) '("default_category" "conflict_policy" "categories"))
+             ((eq kind 'manifest) '("hash_algorithm")))))
+        (columns '("column_mode" "designation" "description" "uns" "cross_ref"))
+        ((eq kind 'schema)
+         (cond
+           ((= name "integrity") '("hash_algorithm" "manifest_file" "verify_before_read" "on_mismatch"))
+           ((= name "manual_pairing") '("enabled" "pair_file" "allow_free_text_override" "conflict_policy"))
+           ((equal (vl-string-search "reference_set:" name) 0)
+            '("side" "material_class" "file" "layout" "table_select" "table_match" "table_index"
+              "header_row" "data_start_row" "data_end_row" "enabled"))
+           ((equal (vl-string-search "join:" name) 0)
+            '("order" "enabled" "strategy" "from_set" "from_field" "to_set" "to_field"
+              "require_unique" "material_class_must_match" "allow_manual_fallback" "description"))))
+        ((eq kind 'rules)
+         (cond
+           ((= name "category_aliases") '("plates" "flanges" "fasteners" "pipes_bars" "fittings"))
+           ((equal (vl-string-search "rule:" name) 0)
+            '("enabled" "priority" "source" "category" "match_type" "pattern" "field" "attribute_tag" "description"))))))
+    (foreach e (cdr (assoc 'kv sec))
+      (setq k (car e))
+      (if (not (or (member k keys) (and columns (MC:--extra-field-p k))))
+        (setq warns (cons (strcat "[" name "] line " (itoa (caddr e)) ": unknown key '" k "' ignored") warns)))))
+  (reverse warns)
+)
+
+(defun MC:--columns-sec (sections id / res s)
+  (setq res nil)
+  (foreach s (MC:--sect-prefixed sections "columns:")
+    (if (= (substr (cdr (assoc 'name s)) 9) id)
+      (setq res s)))
+  res
+)
+
+(defun MC:--field-declared-p (colsec fld / v ok)
+  (if (and colsec (MC:--str-p fld))
+    (progn
+      (setq ok
+        (cond
+          ((member fld '("designation" "description" "uns" "cross_ref")) T)
+          ((and (> (strlen fld) 6)
+                (= (substr fld 1 6) "extra_")
+                (MC:--ident-ok-p (substr fld 7)))
+           T)
+          (T nil)))
+      (if ok
+        (progn
+          (setq v (MC:--sect-val colsec fld))
+          (if (and v (/= (MC:--trim v) "")) T nil))
+        nil))
+    nil)
+)
+
+(defun MC:--set-lookup (schema-cfg / out sid s)
+  (setq out nil)
+  (foreach s (MC:--sect-prefixed (cdr (assoc 'sections schema-cfg)) "reference_set:")
+    (setq sid (substr (cdr (assoc 'name s)) 15))
+    (setq out (cons (list sid
+                          (MC:--sect-val s "side")
+                          (MC:--sect-val s "material_class")
+                          (= (MC:--sect-val s "enabled") "on"))
+                    out)))
+  (reverse out)
+)
+
+;;; Reference-schema section validators.
+(defun MC:--schema-set-errors (sec sid / label errs v)
+  (setq label (strcat "schema reference_set:" sid))
+  (setq errs nil)
+  (if (not (MC:--ident-ok-p sid))
+    (setq errs (cons (strcat "schema: invalid reference_set id '" sid "' (letters, digits, underscore)") errs)))
+  (setq errs (append errs (MC:--req-keys-errors sec label '("side" "material_class" "file" "layout" "table_select" "header_row" "data_start_row" "data_end_row" "enabled"))))
+  (if (not (MC:--enum-ok-p (MC:--sect-val sec "side") '("EN" "ASTM" "ASME")))
+    (setq errs (cons (strcat label ": side must be EN, ASTM or ASME") errs)))
+  (if (not (MC:--enum-ok-p (MC:--sect-val sec "material_class") '("carbon" "stainless")))
+    (setq errs (cons (strcat label ": material_class must be carbon or stainless") errs)))
+  (if (not (MC:--relfile-ok-p (MC:--sect-val sec "file") T))
+    (setq errs (cons (strcat label ": file must be a relative DWG name (wildcards allowed)") errs)))
+  (if (= (MC:--trim (MC:--sect-val sec "layout")) "")
+    (setq errs (cons (strcat label ": layout must be '*' or an exact layout name") errs)))
+  (if (not (MC:--enum-ok-p (MC:--sect-val sec "table_select") '("title_contains" "index")))
+    (setq errs (cons (strcat label ": table_select must be title_contains or index") errs))
+    (progn
+      (if (= (MC:--sect-val sec "table_select") "title_contains")
+        (if (= (MC:--trim (MC:--sect-val sec "table_match")) "")
+          (setq errs (cons (strcat label ": table_match is required when table_select = title_contains") errs))))
+      (if (= (MC:--sect-val sec "table_select") "index")
+        (if (null (MC:--int-in-p (MC:--sect-val sec "table_index") 1 nil))
+          (setq errs (cons (strcat label ": table_index must be a 1-based integer when table_select = index") errs))))))
+  (if (null (MC:--int-in-p (MC:--sect-val sec "header_row") 1 nil))
+    (setq errs (cons (strcat label ": header_row must be a 1-based integer") errs)))
+  (if (null (MC:--int-in-p (MC:--sect-val sec "data_start_row") 1 nil))
+    (setq errs (cons (strcat label ": data_start_row must be a 1-based integer") errs)))
+  (setq v (MC:--sect-val sec "data_end_row"))
+  (if (/= v "auto")
+    (if (null (MC:--int-in-p v 1 nil))
+      (setq errs (cons (strcat label ": data_end_row must be auto or a positive integer") errs))
+      (if (and (MC:--int-in-p (MC:--sect-val sec "data_start_row") 1 nil)
+               (< (atoi v) (atoi (MC:--sect-val sec "data_start_row"))))
+        (setq errs (cons (strcat label ": data_end_row must not be less than data_start_row") errs)))))
+  (if (not (MC:--bool-ok-p (MC:--sect-val sec "enabled")))
+    (setq errs (cons (strcat label ": enabled must be on or off") errs)))
+  errs
+)
+
+(defun MC:--schema-columns-errors (sec cid setids / label errs mode v k e)
+  (setq label (strcat "schema columns:" cid))
+  (setq errs nil)
+  (if (not (member cid setids))
+    (setq errs (cons (strcat label ": no matching [reference_set:" cid "] section") errs)))
+  (setq mode (MC:--sect-val sec "column_mode"))
+  (if (not (MC:--enum-ok-p mode '("index" "header")))
+    (setq errs (cons (strcat label ": column_mode must be index or header") errs)))
+  (setq v (MC:--trim (MC:--sect-val sec "designation")))
+  (if (= v "")
+    (setq errs (cons (strcat label ": designation column is required") errs))
+    (if (= mode "index")
+      (if (null (MC:--int-in-p (MC:--sect-val sec "designation") 1 nil))
+        (setq errs (cons (strcat label ": designation must be a 1-based column number") errs)))))
+  (foreach k '("description" "uns" "cross_ref")
+    (if (MC:--sect-has-p sec k)
+      (progn
+        (setq v (MC:--sect-val sec k))
+        (if (= mode "index")
+          (if (null (MC:--int-in-p v 1 nil))
+            (setq errs (cons (strcat label ": " k " must be a 1-based column number") errs)))
+          (if (= (MC:--trim v) "")
+            (setq errs (cons (strcat label ": " k " must be a non-empty header text") errs)))))))
+  (foreach e (cdr (assoc 'kv sec))
+    (setq k (car e))
+    (if (MC:--extra-field-p k)
+      (progn
+        (setq v (cadr e))
+        (if (= mode "index")
+          (if (null (MC:--int-in-p v 1 nil))
+            (setq errs (cons (strcat label ": " k " must be a 1-based column number") errs)))
+          (if (= (MC:--trim v) "")
+            (setq errs (cons (strcat label ": " k " must be a non-empty header text") errs)))))))
+  errs
+)
+
+(defun MC:--schema-join-errors (sec jid sets sections / label errs fs ts fcol tcol v)
+  (setq label (strcat "schema join:" jid))
+  (setq errs nil)
+  (if (not (MC:--ident-ok-p jid))
+    (setq errs (cons (strcat "schema: invalid join id '" jid "'") errs)))
+  (setq errs (append errs (MC:--req-keys-errors sec label '("order" "enabled" "strategy" "from_set" "from_field" "to_set" "to_field" "require_unique" "material_class_must_match" "allow_manual_fallback"))))
+  (if (null (MC:--int-in-p (MC:--sect-val sec "order") 1 nil))
+    (setq errs (cons (strcat label ": order must be a positive integer") errs)))
+  (if (not (MC:--bool-ok-p (MC:--sect-val sec "enabled")))
+    (setq errs (cons (strcat label ": enabled must be on or off") errs)))
+  (if (not (MC:--bool-ok-p (MC:--sect-val sec "allow_manual_fallback")))
+    (setq errs (cons (strcat label ": allow_manual_fallback must be on or off") errs)))
+  (if (not (MC:--enum-ok-p (MC:--sect-val sec "strategy") '("explicit_cross_reference" "shared_field" "field_to_field")))
+    (setq errs (cons (strcat label ": strategy must be explicit_cross_reference, shared_field or field_to_field") errs)))
+  (if (/= (MC:--sect-val sec "require_unique") "on")
+    (setq errs (cons (strcat label ": require_unique must be on") errs)))
+  (if (/= (MC:--sect-val sec "material_class_must_match") "on")
+    (setq errs (cons (strcat label ": material_class_must_match must be on") errs)))
+  (setq fs (assoc (MC:--lower (MC:--trim (MC:--sect-val sec "from_set"))) sets))
+  (setq ts (assoc (MC:--lower (MC:--trim (MC:--sect-val sec "to_set"))) sets))
+  (if (null fs)
+    (setq errs (cons (strcat label ": from_set '" (MC:--trim (MC:--sect-val sec "from_set")) "' does not exist in reference_schema.txt") errs)))
+  (if (null ts)
+    (setq errs (cons (strcat label ": to_set '" (MC:--trim (MC:--sect-val sec "to_set")) "' does not exist in reference_schema.txt") errs)))
+  (if (and fs ts (equal (car fs) (car ts)))
+    (setq errs (cons (strcat label ": from_set and to_set must be different reference sets") errs)))
+  (if (and fs ts)
+    (progn
+      (if (not (or (and (= (cadr fs) "EN") (member (cadr ts) '("ASTM" "ASME")))
+                   (and (= (cadr ts) "EN") (member (cadr fs) '("ASTM" "ASME")))))
+        (setq errs (cons (strcat label ": sides must join EN with ASTM or ASME (ASTM and ASME are separate sides)") errs)))
+      (if (not (equal (caddr fs) (caddr ts)))
+        (setq errs (cons (strcat label ": from_set and to_set must have the same material_class") errs)))
+      (if (= (MC:--sect-val sec "enabled") "on")
+        (progn
+          (if (not (cadddr fs))
+            (setq errs (cons (strcat label ": enabled join references a disabled from_set") errs)))
+          (if (not (cadddr ts))
+            (setq errs (cons (strcat label ": enabled join references a disabled to_set") errs)))))))
+  (if fs
+    (progn
+      (setq fcol (MC:--columns-sec sections (car fs)))
+      (if (not (MC:--field-declared-p fcol (MC:--sect-val sec "from_field")))
+        (setq errs (cons (strcat label ": from_field '" (MC:--trim (MC:--sect-val sec "from_field")) "' is not declared in [columns:" (car fs) "]") errs)))))
+  (if ts
+    (progn
+      (setq tcol (MC:--columns-sec sections (car ts)))
+      (if (not (MC:--field-declared-p tcol (MC:--sect-val sec "to_field")))
+        (setq errs (cons (strcat label ": to_field '" (MC:--trim (MC:--sect-val sec "to_field")) "' is not declared in [columns:" (car ts) "]") errs)))))
+  (if (and (= (MC:--sect-val sec "strategy") "explicit_cross_reference")
+           (/= (MC:--sect-val sec "to_field") "designation"))
+    (setq errs (cons (strcat label ": explicit_cross_reference requires to_field = designation") errs)))
+  (if (and (= (MC:--sect-val sec "strategy") "shared_field")
+           (/= (MC:--sect-val sec "from_field") (MC:--sect-val sec "to_field")))
+    (setq errs (cons (strcat label ": shared_field requires from_field and to_field to be the same field name") errs)))
+  errs
+)
+
+(defun MC:--validate-schema (cfg / secs errs warns meta sec sid sets njoin nun st det v s)
+  (setq errs nil warns nil secs nil sets nil njoin 0 nun 0)
+  (if (or (null cfg) (/= (cdr (assoc 'status cfg)) "ok"))
+    (MC:--mk-result (list "schema: raw configuration could not be parsed") nil nil)
+    (progn
+      (setq secs (cdr (assoc 'sections cfg)))
+      (setq meta (MC:--sect-find secs "meta"))
+      (setq warns (MC:--unknown-key-warnings secs 'schema))
+      (setq errs (append errs (MC:--semantic-meta-errors cfg "schema" "production" '("schema_id" "status"))))
+      (setq st (MC:--sect-val meta "status"))
+      (if (not (MC:--enum-ok-p st '("unconfigured" "verified")))
+        (setq errs (cons "schema: [meta] status must be unconfigured or verified" errs)))
+      (setq sec (MC:--sect-find secs "integrity"))
+      (if (null sec)
+        (setq errs (cons "schema: missing [integrity] section" errs))
+        (progn
+          (setq errs (append errs (MC:--req-keys-errors sec "schema integrity" '("hash_algorithm" "manifest_file" "verify_before_read" "on_mismatch"))))
+          (if (/= (MC:--sect-val sec "hash_algorithm") "SHA-256")
+            (setq errs (cons "schema integrity: hash_algorithm must be SHA-256" errs)))
+          (if (not (MC:--bool-ok-p (MC:--sect-val sec "verify_before_read")))
+            (setq errs (cons "schema integrity: verify_before_read must be on or off" errs)))
+          (if (not (MC:--enum-ok-p (MC:--sect-val sec "on_mismatch") '("abort" "warn")))
+            (setq errs (cons "schema integrity: on_mismatch must be abort or warn" errs)))
+          (if (not (MC:--relfile-ok-p (MC:--sect-val sec "manifest_file") nil))
+            (setq errs (cons "schema integrity: manifest_file must be a relative file name" errs)))))
+      (setq sec (MC:--sect-find secs "manual_pairing"))
+      (if (null sec)
+        (setq errs (cons "schema: missing [manual_pairing] section" errs))
+        (progn
+          (setq errs (append errs (MC:--req-keys-errors sec "schema manual_pairing" '("enabled" "pair_file" "allow_free_text_override" "conflict_policy"))))
+          (if (not (MC:--bool-ok-p (MC:--sect-val sec "enabled")))
+            (setq errs (cons "schema manual_pairing: enabled must be on or off" errs)))
+          (if (not (MC:--bool-ok-p (MC:--sect-val sec "allow_free_text_override")))
+            (setq errs (cons "schema manual_pairing: allow_free_text_override must be on or off" errs)))
+          (if (/= (MC:--sect-val sec "conflict_policy") "flag")
+            (setq errs (cons "schema manual_pairing: conflict_policy must be flag" errs)))
+          (if (not (MC:--relfile-ok-p (MC:--sect-val sec "pair_file") nil))
+            (setq errs (cons "schema manual_pairing: pair_file must be a relative file name" errs)))))
+      (foreach s (MC:--sect-prefixed secs "reference_set:")
+        (setq sid (substr (cdr (assoc 'name s)) 15))
+        (setq errs (append errs (MC:--schema-set-errors s sid)))
+        (if (assoc sid sets)
+          (setq errs (cons (strcat "schema: duplicate reference_set id '" sid "'") errs))
+          (setq sets (cons (list sid (MC:--sect-val s "side") (MC:--sect-val s "material_class") (= (MC:--sect-val s "enabled") "on")) sets))))
+      (setq sets (reverse sets))
+      (foreach s (MC:--sect-prefixed secs "columns:")
+        (setq sid (substr (cdr (assoc 'name s)) 9))
+        (setq errs (append errs (MC:--schema-columns-errors s sid (mapcar 'car sets)))))
+      (foreach s sets
+        (if (cadddr s)
+          (progn
+            (setq nun (1+ nun))
+            (if (null (MC:--columns-sec secs (car s)))
+              (setq errs (cons (strcat "schema: enabled reference_set:" (car s) " has no [columns:" (car s) "] section") errs))))))
+      (foreach s (MC:--sect-prefixed secs "join:")
+        (setq sid (substr (cdr (assoc 'name s)) 6))
+        (setq errs (append errs (MC:--schema-join-errors s sid sets secs)))
+        (if (= (MC:--sect-val s "enabled") "on") (setq njoin (1+ njoin))))
+      (if (and (= st "unconfigured") (or (> nun 0) (> njoin 0)))
+        (setq warns (cons "schema: status is unconfigured but enabled reference sets or enabled joins are declared; not authorized for production reference loading" warns)))
+      (if (= st "verified")
+        (progn
+          (if (= nun 0)
+            (setq errs (cons "schema: status is verified but no enabled reference set is configured" errs)))
+          (if (= njoin 0)
+            (setq errs (cons "schema: status is verified but no enabled [join:<id>] section is configured" errs)))))
+      (setq det (list (cons 'configured-p (and (= st "verified") (null errs)))
+                      (cons 'reference_sets (length sets))
+                      (cons 'enabled_reference_sets nun)
+                      (cons 'enabled_joins njoin)
+                      (cons 'reference_processing_allowed nil)))
+      (MC:--mk-result errs warns det)))
+)
+
+;;; Manual-pair validators (10-field format preserved; record matching is M09).
+(defun MC:--pair-record-errors (fields line sets override-p / errs pid k f e)
+  (setq errs nil)
+  (if (/= (length fields) 10)
+    (setq errs (cons (strcat "pairs line " (itoa line) ": wrong field count") errs))
+    (progn
+      (setq pid (nth 0 fields))
+      (if (not (MC:--pair-id-ok-p pid))
+        (setq errs (cons (strcat "pairs line " (itoa line) ": invalid pair_id '" pid "' (letters, digits, hyphen)") errs)))
+      (if (= (MC:--trim (nth 1 fields)) "")
+        (setq errs (cons (strcat "pairs line " (itoa line) ": en_designation is empty") errs)))
+      (if (= (MC:--trim (nth 2 fields)) "")
+        (setq errs (cons (strcat "pairs line " (itoa line) ": astm_designation is empty") errs)))
+      (if (and (/= (MC:--trim (nth 1 fields)) "") (/= (MC:--trim (nth 2 fields)) ""))
+        (if (equal (MC:--lower (MC:--trim (nth 1 fields))) (MC:--lower (MC:--trim (nth 2 fields))))
+          (setq errs (cons (strcat "pairs line " (itoa line) ": en_designation and astm_designation must differ") errs))))
+      (if (not (MC:--enum-ok-p (nth 3 fields) '("carbon" "stainless")))
+        (setq errs (cons (strcat "pairs line " (itoa line) ": material_class must be carbon or stainless") errs)))
+      (if (not (MC:--enum-ok-p (nth 4 fields) '("active" "disabled")))
+        (setq errs (cons (strcat "pairs line " (itoa line) ": status must be active or disabled") errs)))
+      (foreach k '(5 6)
+        (setq f (nth k fields))
+        (if (= f "-")
+          (if (not override-p)
+            (setq errs (cons (strcat "pairs line " (itoa line) ": '-' reference requires allow_free_text_override = on") errs))
+            (if (= k 6)
+              (setq errs (cons (strcat "pairs line " (itoa line) ": ref_astm is '-' with free-text override enabled but the target standard (ASTM or ASME) cannot be determined; specify an enabled ASTM or ASME reference set") errs))))
+          (progn
+            (setq e (assoc (MC:--lower f) sets))
+            (if (null e)
+              (setq errs (cons (strcat "pairs line " (itoa line) ": reference set '" f "' does not exist in reference_schema.txt") errs))
+              (progn
+                (if (not (cadddr e))
+                  (setq errs (cons (strcat "pairs line " (itoa line) ": reference set '" (car e) "' is not enabled") errs)))
+                (if (if (= k 5)
+                      (/= (cadr e) "EN")
+                      (not (member (cadr e) '("ASTM" "ASME"))))
+                  (setq errs (cons (strcat "pairs line " (itoa line) ": reference set '" (car e) "' has the wrong side for this field") errs)))
+                (if (/= (caddr e) (nth 3 fields))
+                  (setq errs (cons (strcat "pairs line " (itoa line) ": reference set '" (car e) "' material_class does not match the pair") errs))))))))
+      (if (not (MC:--timestamp-ok-p (nth 7 fields) " " nil))
+        (setq errs (cons (strcat "pairs line " (itoa line) ": created must be YYYY-MM-DD HH:MM:SS") errs)))
+      (if (not (MC:--timestamp-ok-p (nth 8 fields) " " nil))
+        (setq errs (cons (strcat "pairs line " (itoa line) ": modified must be YYYY-MM-DD HH:MM:SS") errs)))))
+  errs
+)
+
+(defun MC:--validate-pairs (cfg sets override-p / secs errs warns meta sec r fields line pid ids
+                            row-errors repeated candidates cls en ast side domain sig sigs
+                            dir key other hit targets members group groups amb)
+  (setq errs nil warns nil)
+  (if (or (null cfg) (/= (cdr (assoc 'status cfg)) "ok"))
+    (MC:--mk-result (list "manual_pairs: raw configuration could not be parsed") nil nil)
+    (progn
+      (setq secs (cdr (assoc 'sections cfg)))
+      (setq meta (MC:--sect-find secs "meta"))
+      (setq warns (MC:--unknown-key-warnings secs 'pairs))
+      (setq errs (append errs (MC:--semantic-meta-errors cfg "manual_pairs" "production" '("origin"))))
+      (if (/= (MC:--sect-val meta "origin") "USER")
+        (setq errs (cons "manual_pairs: [meta] origin must be USER" errs)))
+      (setq sec (MC:--sect-find secs "pairs"))
+      (if (null sec)
+        (setq errs (cons "manual_pairs: missing [pairs] section" errs))
+        (progn
+          (foreach r (cdr (assoc 'records sec))
+            (setq fields (car r))
+            (setq line (cadr r))
+            (setq row-errors (MC:--pair-record-errors fields line sets override-p))
+            (setq errs (append errs row-errors))
+            (if (= (length fields) 10)
+              (progn
+                (setq pid (MC:--trim (car fields)))
+                (if (member pid ids)
+                  (progn
+                    (setq repeated (cons pid repeated))
+                    (setq errs (cons (strcat "pairs line " (itoa line) ": duplicate pair_id '" pid "'") errs)))
+                  (setq ids (cons pid ids)))
+                (if (and (null row-errors) (= (nth 4 fields) "active"))
+                  (setq candidates (cons r candidates))))))
+          ;; Wait for file-wide ID validation so even the first copy is excluded.
+          (foreach r (reverse candidates)
+            (setq fields (car r) line (cadr r) pid (MC:--trim (car fields)))
+            (if (not (member pid repeated))
+              (progn
+                (setq cls (nth 3 fields))
+                (setq en (MC:--lower (MC:--trim (nth 1 fields))))
+                (setq ast (MC:--lower (MC:--trim (nth 2 fields))))
+                (setq side (cadr (assoc (MC:--lower (nth 6 fields)) sets)))
+                (setq domain (strcat "|" cls "|" side))
+                (setq sig (strcat en "|" ast domain))
+                (if (member sig sigs)
+                  (setq warns (cons (strcat "pairs line " (itoa line) ": duplicate active pair configuration") warns))
+                  (setq sigs (cons sig sigs)))
+                ;; Each group stores its key, distinct counterparts and every ID.
+                (foreach dir '(1 2)
+                  (setq key (strcat (if (= dir 1) "EN|" "TARGET|") (if (= dir 1) en ast) domain))
+                  (setq other (if (= dir 1) ast en))
+                  (setq hit (assoc key groups))
+                  (setq targets (cadr hit) members (caddr hit))
+                  (if (not (member other targets))
+                    (progn
+                      ;; Warn once when the group first becomes ambiguous.
+                      (if (= (length targets) 1)
+                        (setq warns
+                          (cons (strcat "pairs line " (itoa line) ": AMBIGUOUS active mapping for "
+                                        (if (= dir 1) "EN" side) " designation '" (nth dir fields)
+                                        "' in class " cls (if (= dir 1) (strcat " target side " side) ""))
+                                warns)))
+                      (setq targets (cons other targets))))
+                  (setq group (list key targets (cons pid members)))
+                  (setq groups (if hit (subst group hit groups) (cons group groups)))))))
+          ;; A pair can be ambiguous in both directions.
+          (foreach group groups
+            (if (cdr (cadr group))
+              (foreach pid (caddr group)
+                (if (not (member pid amb))
+                  (setq amb (cons pid amb))))))))
+      (MC:--mk-result errs warns (list (cons 'ambiguous_pair_ids (reverse amb))))))
+)
+
+;;; Component-rule validators (classification itself is M10).
+(defun MC:--rule-errors (sec rid sch / label errs warns src fld msg)
+  (setq label (strcat "rules rule:" rid))
+  (setq errs nil warns nil)
+  (if (not (MC:--ident-ok-p rid))
+    (setq errs (cons (strcat "rules: invalid rule id '" rid "'") errs)))
+  (setq errs (append errs (MC:--req-keys-errors sec label '("enabled" "priority" "source" "category" "match_type" "pattern"))))
+  (setq src (MC:--sect-val sec "source"))
+  (if (not (MC:--bool-ok-p (MC:--sect-val sec "enabled")))
+    (setq errs (cons (strcat label ": enabled must be on or off") errs)))
+  (if (null (MC:--int-value (MC:--sect-val sec "priority")))
+    (setq errs (cons (strcat label ": priority must be a signed integer within the supported 32-bit range") errs)))
+  (if (not (MC:--enum-ok-p src '("table_description" "layer" "block_name" "block_attribute")))
+    (setq errs (cons (strcat label ": source must be table_description, layer, block_name or block_attribute") errs)))
+  (if (not (MC:--enum-ok-p (MC:--sect-val sec "category") '("PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS")))
+    (setq errs (cons (strcat label ": category must be PLATES, FLANGES, FASTENERS, PIPES_BARS or FITTINGS (UNCLASSIFIED is a fallback, never a rule category)") errs)))
+  (if (not (MC:--enum-ok-p (MC:--sect-val sec "match_type") '("wildcard" "contains" "exact" "prefix")))
+    (setq errs (cons (strcat label ": match_type must be wildcard, contains, exact or prefix") errs)))
+  (if (= (MC:--trim (MC:--sect-val sec "pattern")) "")
+    (setq errs (cons (strcat label ": pattern is required") errs)))
+  (if (= src "table_description")
+    (progn
+      (setq fld (MC:--sect-val sec "field"))
+      (if (null fld) (setq fld "description"))
+      (cond
+        ((not (or (member fld '("description" "component")) (MC:--extra-field-p fld)))
+         (setq errs (cons (strcat label ": field must be description, component or a lowercase extra_<name> field") errs)))
+        ((not (member fld (cdr (assoc 'declared-fields sch))))
+         (setq msg (strcat label ": field '" fld "' "
+                     (if (= fld "component")
+                       "has no documented schema storage"
+                       "cannot be confirmed in a valid enabled reference set")))
+         (if (cdr (assoc 'verified-p sch))
+           (setq errs (cons msg errs))
+           (setq warns (cons msg warns)))))))
+  (if (= src "block_attribute")
+    (if (= (MC:--trim (MC:--sect-val sec "attribute_tag")) "")
+      (setq errs (cons (strcat label ": attribute_tag is required when source = block_attribute") errs))))
+  (list errs warns)
+)
+
+(defun MC:--validate-rules (cfg scfg sets / secs errs warns meta sec sid s toks tok e k com an ent
+                                        sch ssecs sst flds res amap entry)
+  (setq errs nil warns nil)
+  (if (or (null cfg) (/= (cdr (assoc 'status cfg)) "ok"))
+    (MC:--mk-result (list "component_rules: raw configuration could not be parsed") nil nil)
+    (progn
+      (setq secs (cdr (assoc 'sections cfg)))
+      (setq sch nil)
+      (if (and scfg (= (cdr (assoc 'status scfg)) "ok"))
+        (progn
+          (setq ssecs (cdr (assoc 'sections scfg)))
+          (setq sst (MC:--sect-val (MC:--sect-find ssecs "meta") "status"))
+          (setq flds nil)
+          ;; Only a validated, configured schema supplies sets. This checks
+          ;; configuration availability, not the matched record (M10).
+          (foreach entry sets
+            (if (nth 3 entry)
+              (progn
+                (setq s (MC:--columns-sec ssecs (car entry)))
+                (foreach e (cdr (assoc 'kv s))
+                  (setq k (car e))
+                  (if (and (or (= k "description") (MC:--extra-field-p k))
+                           (MC:--field-declared-p s k))
+                    (setq flds (cons k flds)))))))
+          (setq sch (list (cons 'verified-p (= sst "verified"))
+                          (cons 'declared-fields flds)))))
+      (setq meta (MC:--sect-find secs "meta"))
+      (setq warns (MC:--unknown-key-warnings secs 'rules))
+      (setq errs (append errs (MC:--semantic-meta-errors cfg "component_rules" "production" '("default_category" "conflict_policy" "categories"))))
+      (if (/= (MC:--sect-val meta "default_category") "UNCLASSIFIED")
+        (setq errs (cons "component_rules: [meta] default_category must be UNCLASSIFIED" errs)))
+      (if (/= (MC:--sect-val meta "conflict_policy") "unclassified_on_conflict")
+        (setq errs (cons "component_rules: [meta] conflict_policy must be unclassified_on_conflict" errs)))
+      (setq toks (mapcar 'MC:--trim (MC:--split (MC:--trim (MC:--sect-val meta "categories")) ",")))
+      (foreach tok toks
+        (if (not (member tok '("PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS")))
+          (setq errs (cons (strcat "component_rules: invalid [meta] category token '" tok "'") errs))))
+      (setq amap nil)
+      (setq sec (MC:--sect-find secs "category_aliases"))
+      (if sec
+        (foreach e (cdr (assoc 'kv sec))
+          (setq k (strcase (car e)))
+          (if (member k '("PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS"))
+            (progn
+              (setq com (mapcar 'MC:--trim (MC:--split (MC:--trim (cadr e)) ",")))
+              (foreach tok com
+                (if (= tok "")
+                  (setq errs (cons (strcat "component_rules: empty alias for '" (car e) "'") errs))
+                  (progn
+                    (setq an (MC:--lower tok))
+                    (setq ent (assoc an amap))
+                    (if ent
+                      (if (= (cadr ent) k)
+                        (setq warns (cons (strcat "component_rules: duplicate alias '" tok "' for category " k) warns))
+                        (setq errs (cons (strcat "component_rules: alias '" tok "' is assigned to conflicting categories " (cadr ent) " and " k) errs)))
+                      (setq amap (cons (list an k) amap))))))))))
+      (foreach s (MC:--sect-prefixed secs "rule:")
+        (setq sid (substr (cdr (assoc 'name s)) 6))
+        (setq res (MC:--rule-errors s sid sch))
+        (setq errs (append errs (car res)))
+        (setq warns (append warns (cadr res))))
+      (MC:--mk-result errs warns nil)))
+)
+
+;;; Reference-manifest validators (no DWG reading, no hash calculation).
+;;; Format 1 has no size ceiling or size placeholder. Keep the original digits.
+(defun MC:--size-bytes-ok-p (v)
+  (MC:--digits-p v)
+)
+
+(defun MC:--manifest-record-errors (fields line sets schema-secs
+                                    / errs e file spec names patterns name pat
+                                      ok i j star retry ch)
+  (setq errs nil)
+  (if (/= (length fields) 7)
+    (setq errs (cons (strcat "manifest line " (itoa line) ": wrong field count") errs))
+    (progn
+      (setq e (assoc (MC:--lower (nth 0 fields)) sets))
+      (if (null e)
+        (setq errs (cons (strcat "manifest line " (itoa line) ": unknown reference set '" (nth 0 fields) "'") errs))
+        (progn
+          (if (not (nth 3 e))
+            (setq errs (cons (strcat "manifest line " (itoa line) ": reference set '" (car e) "' is not enabled") errs)))
+          (if (/= (nth 1 fields) (cadr e))
+            (setq errs (cons (strcat "manifest line " (itoa line) ": side does not match reference set '" (car e) "'") errs)))
+          (if (/= (nth 2 fields) (caddr e))
+            (setq errs (cons (strcat "manifest line " (itoa line) ": material_class does not match reference set '" (car e) "'") errs)))))
+      (setq file (nth 3 fields))
+      (cond
+        ((or (not (MC:--relfile-ok-p file nil))
+             (< (strlen file) 5)
+             (/= (strcase (substr file (- (strlen file) 3))) ".DWG"))
+         (setq errs (cons (strcat "manifest line " (itoa line) ": expected a concrete relative DWG filename") errs)))
+        (e
+         (setq spec (MC:--sect-val
+                      (MC:--sect-find schema-secs (strcat "reference_set:" (car e))) "file"))
+         (setq ok (MC:--relfile-ok-p spec T))
+         (if ok
+           (progn
+             (setq names (MC:--split (vl-string-translate "\\" "/" (MC:--lower file)) "/"))
+             (setq patterns (MC:--split (vl-string-translate "\\" "/" (MC:--lower spec)) "/"))
+             (setq ok (= (length names) (length patterns)))
+             ;; Only * and ? have special meaning. Neither crosses a separator.
+             (while (and ok names)
+               (setq name (car names) pat (car patterns))
+               (setq i 1 j 1 star nil retry nil)
+               (while (and ok (<= i (strlen name)))
+                 (setq ch (if (<= j (strlen pat)) (substr pat j 1) ""))
+                 (cond
+                   ((= ch "*") (setq star j retry i j (1+ j)))
+                   ((or (= ch "?") (= ch (substr name i 1)))
+                    (setq i (1+ i) j (1+ j)))
+                   (star (setq retry (1+ retry) i retry j (1+ star)))
+                   (T (setq ok nil))))
+               (while (and (<= j (strlen pat)) (= (substr pat j 1) "*"))
+                 (setq j (1+ j)))
+               (setq ok (and ok (> j (strlen pat))))
+               (setq names (cdr names) patterns (cdr patterns)))))
+         (if (not ok)
+           (setq errs (cons (strcat "manifest line " (itoa line) ": file does not match reference set '" (car e) "'") errs)))))
+      (if (not (MC:--size-bytes-ok-p (nth 4 fields)))
+        (setq errs (cons (strcat "manifest line " (itoa line) ": size_bytes must be a non-negative integer") errs)))
+      (if (not (MC:--timestamp-ok-p (nth 5 fields) "T" T))
+        (setq errs (cons (strcat "manifest line " (itoa line) ": modified_utc must be YYYY-MM-DDTHH:MM:SSZ") errs)))
+      (if (not (MC:--sha256-ok-p (nth 6 fields)))
+        (setq errs (cons (strcat "manifest line " (itoa line) ": sha256 must be 64 lowercase hex characters or '-'") errs)))))
+  errs
+)
+
+(defun MC:--validate-manifest (cfg sets schema-secs
+                              / secs errs warns meta sec r fields line sig seen
+                                row-errors sid valid duplicates covered e)
+  (setq errs nil warns nil seen nil)
+  (if (or (null cfg) (/= (cdr (assoc 'status cfg)) "ok"))
+    (MC:--mk-result (list "reference_manifest: raw configuration could not be parsed") nil nil)
+    (progn
+      (setq secs (cdr (assoc 'sections cfg)))
+      (setq meta (MC:--sect-find secs "meta"))
+      (setq warns (MC:--unknown-key-warnings secs 'manifest))
+      (setq errs (append errs (MC:--semantic-meta-errors cfg "reference_manifest" "production" '("hash_algorithm"))))
+      (if (/= (MC:--sect-val meta "hash_algorithm") "SHA-256")
+        (setq errs (cons "reference_manifest: [meta] hash_algorithm must be SHA-256" errs)))
+      (setq sec (MC:--sect-find secs "files"))
+      (if (null sec)
+        (setq errs (cons "reference_manifest: missing [files] section" errs))
+        (progn
+          (foreach r (cdr (assoc 'records sec))
+            (setq fields (car r))
+            (setq line (cadr r))
+            (setq row-errors (MC:--manifest-record-errors fields line sets schema-secs))
+            (setq errs (append errs row-errors))
+            (if (= (length fields) 7)
+              (progn
+                (setq sid (MC:--lower (MC:--trim (car fields))))
+                (setq sig (strcat sid "|" (vl-string-translate "\\" "/" (MC:--lower (MC:--trim (nth 3 fields))))))
+                (if (member sig seen)
+                  (progn
+                    (setq duplicates (cons sig duplicates))
+                    (setq errs (cons (strcat "manifest line " (itoa line) ": duplicate entry for the same reference set and file") errs)))
+                  (setq seen (cons sig seen)))
+                (if (null row-errors)
+                  (setq valid (cons (cons sig sid) valid))))))))
+      ;; Exclude both copies of a duplicate. M05 must still enumerate files
+      ;; and verify actual digests. A "-" digest supplies no integrity evidence.
+      (if (= (MC:--sect-val (MC:--sect-find schema-secs "meta") "status") "verified")
+        (progn
+          (foreach r valid
+            (if (not (member (car r) duplicates))
+              (setq covered (cons (cdr r) covered))))
+          (foreach e sets
+            (if (and (nth 3 e) (not (member (car e) covered)))
+              (setq errs (cons (strcat "reference_manifest: no valid record for enabled reference set '" (car e) "'") errs))))))
+      (MC:--mk-result errs warns (list (cons 'integrity_verified nil)))))
+)
+
+;;; Aggregate M03 validation for the session (stored under 'validation).
+(defun MC:--session-cfg (sess key)
+  (cdr (assoc key (cdr (assoc 'config sess))))
+)
+
+;;; Shared gates for fresh, skipped and completed M03/M04 results.
+(defun MC:--validation-state (status)
+  (list (cons 'status status)
+        (cons 'm03_status status)
+        (cons 'm04_status "not_run")
+        (cons 'semantic_ready nil)
+        (cons 'schema_configured nil)
+        (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil)
+        (cons 'integrity_verified nil)
+        (cons 'conversion_ready nil))
+)
+
+;;; Cross-file filename consistency (M04-D). Compares runtime path preferences
+;;; and schema-owned filename fields with the fixed files loaded by M02.
+(defun MC:--config-consistency (sess / errs cfg full scfg sec v shots e)
+  (setq errs nil)
+  (setq cfg (cdr (assoc 'config sess)))
+  (setq full (cdr (assoc 'runtime cfg)))
+  (setq shots
+    (list
+      (list "paths" "schema_file" "reference_schema.txt")
+      (list "paths" "pair_file" "manual_pairs.txt")
+      (list "paths" "component_rules_file" "component_rules.txt")
+      (list "paths" "manifest_file" "reference_manifest.txt")
+      (list "integrity" "manifest_file" "reference_manifest.txt")))
+  (if (and full (equal (cdr (assoc 'status full)) "ok"))
+    (foreach e shots
+      (setq sec (MC:--sect-find (cdr (assoc 'sections full)) (car e)))
+      (setq v (MC:--sect-val sec (cadr e)))
+      (if (and v (/= (MC:--trim v) "") (/= (MC:--trim v) (caddr e)))
+        (setq errs (cons (strcat "consistency: runtime " (car e) "/" (cadr e) " = '" v "' conflicts with the configuration file loaded by M02 ('" (caddr e) "')") errs)))))
+  (setq scfg (cdr (assoc 'schema cfg)))
+  (if (and scfg (equal (cdr (assoc 'status scfg)) "ok"))
+    (progn
+      (setq sec (MC:--sect-find (cdr (assoc 'sections scfg)) "manual_pairing"))
+      (setq v (MC:--sect-val sec "pair_file"))
+      (if (and v (/= (MC:--trim v) "") (/= (MC:--trim v) "manual_pairs.txt"))
+        (setq errs (cons (strcat "consistency: reference_schema [manual_pairing] pair_file = '" v "' conflicts with the manual-pairs file loaded by M02 ('manual_pairs.txt')") errs)))
+      (setq sec (MC:--sect-find (cdr (assoc 'sections scfg)) "integrity"))
+      (setq v (MC:--sect-val sec "manifest_file"))
+      (if (and v (/= (MC:--trim v) "") (/= (MC:--trim v) "reference_manifest.txt"))
+        (setq errs (cons (strcat "consistency: reference_schema [integrity] manifest_file = '" v "' conflicts with the manifest file loaded by M02 ('reference_manifest.txt')") errs)))))
+  (list (cons 'status (if errs "error" "ok"))
+        (cons 'errors (reverse errs)))
+)
+
+(defun MC:--validate-configs (sess / scfg pcfg rcfg mcfg sres pres rres mres sets schema-ok override-p secs mp ok rtcfg m04res consres m03ok st sconf)
+  (if (not (MC:--required-config-ok-p sess))
+    (MC:--validation-state "not_run")
+    (progn
+      (setq scfg (MC:--session-cfg sess 'schema))
+      (setq pcfg (MC:--session-cfg sess 'manual_pairs))
+      (setq rcfg (MC:--session-cfg sess 'component_rules))
+      (setq mcfg (MC:--session-cfg sess 'manifest))
+      (setq sres (MC:--validate-schema scfg))
+      (setq schema-ok (= (cdr (assoc 'status sres)) "ok"))
+      (setq sets nil override-p nil)
+      (if (and schema-ok scfg)
+        (progn
+          (setq sets (MC:--set-lookup scfg))
+          (setq secs (cdr (assoc 'sections scfg)))
+          (setq mp (MC:--sect-find secs "manual_pairing"))
+          (setq override-p (= (MC:--sect-val mp "allow_free_text_override") "on"))))
+      (setq pres (MC:--validate-pairs pcfg sets override-p))
+      (setq rres (MC:--validate-rules rcfg scfg
+                   (if (and schema-ok (cdr (assoc 'configured-p (cdr (assoc 'details sres)))))
+                     sets nil)))
+      (setq mres (MC:--validate-manifest mcfg sets secs))
+      (setq m03ok (and (equal (cdr (assoc 'status sres)) "ok")
+                       (equal (cdr (assoc 'status pres)) "ok")
+                       (equal (cdr (assoc 'status rres)) "ok")
+                       (equal (cdr (assoc 'status mres)) "ok")))
+      ;; M04 runs independently, even when M03 reported semantic errors.
+      (setq rtcfg (MC:--session-cfg sess 'runtime))
+      (setq m04res (MC:--resolve-settings rtcfg))
+      (setq consres (MC:--config-consistency sess))
+      (setq st (cond
+                 ((or (not m03ok)
+                      (equal (cdr (assoc 'status m04res)) "error")
+                      (equal (cdr (assoc 'status consres)) "error")) "error")
+                 ((equal (cdr (assoc 'status m04res)) "unresolved") "unresolved")
+                 ((equal (cdr (assoc 'status m04res)) "not_run") "not_run")
+                 (T "ok")))
+      (setq sconf (if schema-ok
+                    (cdr (assoc 'configured-p (cdr (assoc 'details sres))))
+                    nil))
+      (list (cons 'status st)
+            (cons 'm03_status (if m03ok "ok" "error"))
+            (cons 'm04_status (cdr (assoc 'status m04res)))
+            (cons 'schema sres)
+            (cons 'pairs pres)
+            (cons 'rules rres)
+            (cons 'manifest mres)
+            (cons 'm04 m04res)
+            (cons 'consistency consres)
+            (cons 'semantic_ready (if (and m03ok (equal st "ok")) T nil))
+            (cons 'schema_configured (if sconf T nil))
+            (cons 'reference_processing_allowed nil)
+            (cons 'reference_data_ready nil)
+            (cons 'integrity_verified nil)
+            (cons 'conversion_ready nil))))
+)
+
+(defun MC:--validate-session-config (sess / res m r e)
+  (setq res (MC:--validate-configs sess))
+  (if (MC:--session-alist-p sess)
+    (setq MC:*session* (MC:--assoc-set sess 'validation res)))
+  (if (/= (cdr (assoc 'status res)) "not_run")
+    (progn
+      (foreach m '(schema pairs rules manifest)
+        (setq r (cdr (assoc m res)))
+        (foreach e (cdr (assoc 'errors r))
+          (MC:--log-event "error" "M03" e (vl-symbol-name m)))
+        (foreach e (cdr (assoc 'warnings r))
+          (MC:--log-event "warning" "M03" e (vl-symbol-name m))))
+      (setq r (cdr (assoc 'm04 res)))
+      (if r
+        (progn
+          (foreach e (cdr (assoc 'errors r))
+            (MC:--log-event "error" "M04" e "runtime"))
+          (foreach e (cdr (assoc 'warnings r))
+            (MC:--log-event "warning" "M04" e "runtime"))
+          (foreach e (cdr (assoc 'unresolved r))
+            (MC:--log-event "warning" "M04" (strcat "unresolved mandatory preference: " e) "runtime"))))
+      (setq r (cdr (assoc 'consistency res)))
+      (if r
+        (foreach e (cdr (assoc 'errors r))
+          (MC:--log-event "error" "CONSISTENCY" e nil)))))
+  res
+)
+
+;;; ---------------------------------------------------------------------------
+;;; SECTION 3C - M04-B/M04-C runtime specification, validation and resolution
+;;; ---------------------------------------------------------------------------
+;;; Pure, side-effect-free runtime settings specification and resolution.
+;;; No file I/O, registry, network, DWG access or filesystem probing.
+;;; M04-B: ordinary types, defaults, canonical filename consistency and
+;;; defensive raw-payload validation. M04-C: locked-setting enforcement,
+;;; conversion direction resolution and explicit confirmation/approval
+;;; request state. The resolver remains pure and standalone; its result is
+;;; now consumed by the session-validation aggregate, which also performs
+;;; cross-file consistency checks. M05+ operational readiness stays nil.
+
+;;; Sole authoritative runtime settings specification table.
+;;; 44 keys / 11 sections (3 [meta] metadata + 41 operational settings).
+;;; Entry: (key type allowed default required locked policy explicit-note consumer)
+(defun MC:--runtime-defaults ()
+  (list
+    (list "meta/format_version" 'enum '("1") nil T nil 'meta nil "M04")
+    (list "meta/data_class" 'enum '("runtime") nil T nil 'meta nil "M04")
+    (list "meta/description" 'text nil "" nil nil 'meta nil "M04")
+    (list "paths/reference_folder" 'refpath nil "" nil nil 'ordinary "untrusted preference only; not filesystem authorization" "M01")
+    (list "paths/schema_file" 'canonfile '("reference_schema.txt") "reference_schema.txt" nil nil 'ordinary "must match the file loaded by M02" "M03")
+    (list "paths/pair_file" 'canonfile '("manual_pairs.txt") "manual_pairs.txt" nil nil 'ordinary "must match the file loaded by M02" "M03")
+    (list "paths/component_rules_file" 'canonfile '("component_rules.txt") "component_rules.txt" nil nil 'ordinary "must match the file loaded by M02" "M03")
+    (list "paths/manifest_file" 'canonfile '("reference_manifest.txt") "reference_manifest.txt" nil nil 'ordinary "must match the file loaded by M02" "M05")
+    (list "paths/reports_folder" 'reldir nil "Reports" nil nil 'ordinary nil "M16")
+    (list "paths/tests_folder" 'reldir nil "Tests" nil nil 'ordinary nil "M16")
+    (list "conversion/default_direction" 'enum '("EN_TO_ASTM" "EN_TO_ASME" "ASTM_TO_EN" "ASME_TO_EN") nil nil nil 'direction "explicit valid selection required when unresolved" "M12")
+    (list "conversion/default_mode" 'enum '("CONVERT_ALL" "REVIEW_INDIVIDUALLY") "REVIEW_INDIVIDUALLY" nil nil 'ordinary nil "M13")
+    (list "conversion/default_scope" 'enum '("ENTIRE_DRAWING" "SELECTED_OBJECTS") "ENTIRE_DRAWING" nil nil 'ordinary nil "M13")
+    (list "conversion/default_material_category" 'enum '("STAINLESS" "CARBON" "ALL") "ALL" nil nil 'ordinary nil "M13")
+    (list "conversion/default_component_category" 'enum '("PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS" "ALL") "ALL" nil nil 'ordinary nil "M13")
+    (list "conversion/include_unclassified" 'bool '("on" "off") "off" nil nil 'ordinary "setting on requires explicit user confirmation; value alone is not permission" "M13")
+    (list "conversion/confirm_include_unclassified" 'bool '("on") "on" T T 'locked "confirmation dialog always required" "M13")
+    (list "normalization/uppercase" 'bool '("on" "off") "on" nil nil 'ordinary nil "M08")
+    (list "normalization/trim" 'bool '("on" "off") "on" nil nil 'ordinary nil "M08")
+    (list "normalization/collapse_whitespace" 'bool '("on" "off") "on" nil nil 'ordinary nil "M08")
+    (list "normalization/unify_separators" 'bool '("on" "off") "on" nil nil 'ordinary nil "M08")
+    (list "normalization/fullwidth_to_ascii" 'bool '("on" "off") "on" nil nil 'ordinary nil "M08")
+    (list "matching/boundary_aware" 'bool '("on" "off") "on" nil nil 'ordinary nil "M08")
+    (list "matching/longest_match_first" 'bool '("on" "off") "on" nil nil 'ordinary nil "M08")
+    (list "matching/require_unique_counterpart" 'bool '("on") "on" T T 'locked nil "M08")
+    (list "matching/allow_ambiguous_autoconvert" 'bool '("off") "off" T T 'locked nil "M09")
+    (list "matching/allow_unmatched_autoconvert" 'bool '("off") "off" T T 'locked nil "M09")
+    (list "block_definitions/convert_block_definition_text" 'bool '("on" "off") "off" nil nil 'ordinary "on requires explicit per-use user approval; value alone is not permission" "M15")
+    (list "block_definitions/require_explicit_approval" 'bool '("on") "on" T T 'locked "approval required every time block-definition text is enabled" "M15")
+    (list "attributes/process_individual_attributes" 'bool '("on" "off") "on" nil nil 'ordinary nil "M11")
+    (list "attributes/skip_constant_attributes" 'bool '("on" "off") "on" nil nil 'ordinary nil "M11")
+    (list "integrity/hash_algorithm" 'enum '("SHA-256") "SHA-256" T T 'locked "verification performed only by M05/M06" "M05")
+    (list "integrity/verify_before_read" 'bool '("on" "off") "on" nil nil 'ordinary "production default on; verification not performed by M04" "M05")
+    (list "integrity/on_mismatch" 'enum '("abort" "warn") "abort" nil nil 'ordinary "warn is explicit opt-in only; never changes safe defaults" "M05")
+    (list "integrity/manifest_file" 'canonfile '("reference_manifest.txt") "reference_manifest.txt" nil nil 'ordinary "must agree with paths/manifest_file and M02-loaded file" "M05")
+    (list "reports/write_txt" 'bool '("on" "off") "on" nil nil 'ordinary nil "M16")
+    (list "reports/write_csv" 'bool '("on" "off") "on" nil nil 'ordinary nil "M16")
+    (list "reports/write_preview_file" 'bool '("on" "off") "on" nil nil 'ordinary nil "M16")
+    (list "reports/recovery_journal" 'bool '("on" "off") "off" nil nil 'ordinary "opt-in; never auto-replayed" "M17")
+    (list "ui/remember_last_options" 'bool '("on" "off") "on" nil nil 'ordinary nil "M13")
+    (list "ui/list_line_width" 'intpos nil "132" nil nil 'ordinary "positive signed 32-bit representation limit only; practical rendering limits belong to M13/M16" "M13")
+    (list "safety/undo_group" 'bool '("on" "off") "on" nil nil 'ordinary nil "M15")
+    (list "safety/session_backup" 'bool '("on" "off") "on" nil nil 'ordinary nil "M15")
+    (list "safety/network_access" 'enum '("disabled") "disabled" T T 'locked "no internet access exists in the application" "M06")
+  )
+)
+
+;;; Known runtime section names (single source for unknown-section diagnostics).
+(defun MC:--runtime-sections ()
+  '("meta" "paths" "conversion" "normalization" "matching" "block_definitions"
+    "attributes" "integrity" "reports" "ui" "safety")
+)
+
+;;; Lexical path validation for runtime path values (side-effect-free).
+;;; kind: 'relfile 'reldir 'refpath. Never touches the filesystem.
+(defun MC:--rt-path-ok-p (v kind / ok body cpos c nv segs seg n lastc i ch base)
+  (if (not (MC:--str-p v))
+    nil
+    (progn
+      (setq ok T body v)
+      (cond
+        ((eq kind 'refpath)
+         (if (= (MC:--trim v) "")
+           (setq ok T)
+           (progn
+             (setq cpos (vl-string-search ":" v 0))
+             (if (vl-string-search "*" v 0) (setq ok nil))
+             (if (vl-string-search "?" v 0) (setq ok nil))
+             (if (vl-string-search "|" v 0) (setq ok nil))
+             (if cpos
+               (progn
+                 (setq c (ascii (MC:--lower (substr v 1 1))))
+                 (if (or (/= cpos 1) (< c 97) (> c 122)) (setq ok nil))
+                 (if (< (strlen v) 4)
+                   (setq ok nil)
+                   (progn
+                     (if (not (or (= (substr v 3 1) "\\") (= (substr v 3 1) "/")))
+                       (setq ok nil))
+                     (setq body (substr v 4)))))
+               (progn
+                 (if (or (= (substr v 1 1) "\\") (= (substr v 1 1) "/"))
+                   (setq ok nil)))))))
+        (T
+         (if (not (MC:--relfile-ok-p v nil))
+           (setq ok nil))))
+      (if (and (eq kind 'refpath) (/= (MC:--trim v) "") ok)
+        (if (and body (/= body ""))
+          (if (not (MC:--relfile-ok-p body nil)) (setq ok nil))
+          (setq ok nil)))
+      (if (and ok (= body "") (not (eq kind 'refpath)))
+        (setq ok nil))
+      (if (and ok (or (not (eq kind 'refpath)) (/= (MC:--trim v) "")))
+        (progn
+          (setq nv (vl-string-translate "\\" "/" body))
+          (setq segs (MC:--split nv "/"))
+          (foreach seg segs
+            (if ok
+              (progn
+                (if (or (= seg "") (= seg ".") (= seg "..")) (setq ok nil))
+                (if ok
+                  (progn
+                    (setq n (strlen seg))
+                    (setq lastc (ascii (substr seg n 1)))
+                    (if (or (= lastc 46) (= lastc 32)) (setq ok nil))
+                    (setq base (strcase (car (MC:--split seg "."))))
+                    (setq i 0)
+                    (while (and ok (< i n))
+                      (setq i (1+ i))
+                      (setq ch (ascii (substr seg i 1)))
+                      (if (or (< ch 32) (= ch 34) (= ch 60) (= ch 62) (= ch 124)
+                              (= ch 42) (= ch 63) (= ch 58))
+                        (setq ok nil))))))))))
+      (if ok T nil)))
+)
+
+;;; Type validation for one specification entry. No defaults are applied here.
+;;; Boolean values must satisfy both on/off syntax and the specification's
+;;; allowed list, so a locked Boolean accepts only its conservative value.
+(defun MC:--rt-value-valid-p (spec v / typ allowed n)
+  (setq typ (cadr spec) allowed (caddr spec))
+  (cond
+    ((eq typ 'text) (if (MC:--str-p v) T nil))
+    ((eq typ 'bool) (if (and (MC:--bool-ok-p v) (member v allowed)) T nil))
+    ((eq typ 'enum) (MC:--enum-ok-p v allowed))
+    ((eq typ 'canonfile)
+     (if (and (MC:--rt-path-ok-p v 'relfile) (equal v (car allowed))) T nil))
+    ((eq typ 'relfile) (MC:--rt-path-ok-p v 'relfile))
+    ((eq typ 'reldir) (MC:--rt-path-ok-p v 'reldir))
+    ((eq typ 'refpath) (MC:--rt-path-ok-p v 'refpath))
+    ((eq typ 'intpos)
+     (setq n (MC:--int-value v))
+     (if n (if (> n 0) T nil) nil))
+    (T nil))
+)
+
+;;; Pure runtime settings resolution (M04-B ordinary layer + M04-C locked /
+;;; direction / explicit confirmation policies; standalone, no session use).
+;;; Input: parsed M02 runtime config alist (not mutated).
+;;; Output: alist with status, ordinary_status, errors, warnings, settings,
+;;; unresolved, request/authorization states and conservative readiness flags.
+(defun MC:--resolve-settings (rt-cfg / spec rspec secs errs warns entries unresolved pending
+                                        known s nm kv e k sp typ def policy
+                                        sec-nm sec-obj present v ok diag eff src st
+                                        entry idx m1 m2 inc-req blk-req ent2)
+  (setq errs nil warns nil entries nil unresolved nil pending nil)
+  (setq rspec (assoc 'runtime (MC:--config-file-specs)))
+  (if (not (MC:--raw-payload-ok-p rt-cfg rspec))
+    (list (cons 'status "not_run")
+          (cons 'ordinary_status "not_run")
+          (cons 'errors nil)
+          (cons 'warnings nil)
+          (cons 'settings nil)
+          (cons 'unresolved nil)
+          (cons 'policy_pending nil)
+          (cons 'include_unclassified_requested nil)
+          (cons 'include_unclassified_confirmation_required nil)
+          (cons 'include_unclassified_authorized nil)
+          (cons 'block_definition_modification_requested nil)
+          (cons 'block_definition_approval_required nil)
+          (cons 'block_definition_modification_authorized nil)
+          (cons 'reference_processing_allowed nil)
+          (cons 'reference_data_ready nil)
+          (cons 'integrity_verified nil)
+          (cons 'conversion_ready nil)
+          (cons 'note "runtime validation not run (raw prerequisites not satisfied); session aggregate not invoked"))
+    (progn
+      (setq spec (MC:--runtime-defaults))
+      (setq secs (cdr (assoc 'sections rt-cfg)))
+      (setq known (MC:--runtime-sections))
+      (foreach s secs
+        (setq nm (cdr (assoc 'name s)))
+        (if (not (member nm known))
+          (setq warns (cons (strcat "runtime_settings: unknown section [" nm "] ignored") warns)))
+        (if (member nm known)
+          (foreach e (cdr (assoc 'kv s))
+            (setq k (strcat nm "/" (car e)))
+            (if (null (assoc k spec))
+              (setq warns (cons (strcat "runtime_settings: unknown key '" k "' ignored") warns))))))
+      (foreach sp spec
+        (setq k (car sp))
+        (setq idx (vl-string-search "/" k 0))
+        (setq sec-nm (substr k 1 idx))
+        (setq typ (cadr sp))
+        (setq def (cadddr sp))
+        (setq policy (nth 6 sp))
+        (setq sec-obj (MC:--sect-find secs sec-nm))
+        (setq present (MC:--sect-has-p sec-obj (substr k (+ 2 idx))))
+        (setq v (MC:--sect-val sec-obj (substr k (+ 2 idx))))
+        (setq ok (if present (MC:--rt-value-valid-p sp v) nil))
+        (setq diag nil eff nil src "unresolved" st "ok")
+        (cond
+          ((eq policy 'meta)
+           (cond
+             ((not present)
+              (if (nth 4 sp)
+                (progn
+                  (setq st "error" src "unresolved"
+                        diag (list (strcat "runtime_settings: missing required metadata '" k "'")))
+                  (setq errs (cons (car diag) errs)))
+                (setq eff def src "default" st "ok")))
+             (ok
+              (setq eff v src "configured" st "ok"))
+             (T
+              (setq st "error" src "unresolved"
+                    diag (list (strcat "runtime_settings: invalid required metadata '" k "'")))
+              (setq errs (cons (car diag) errs)))))
+          ((eq policy 'locked)
+           (cond
+             ((not present)
+              (setq eff def src "forced_safe" st "error"
+                    diag (list (strcat "runtime_settings: missing locked setting '" k "'; conservative value retained")))
+              (setq errs (cons (car diag) errs)))
+             (ok
+              (setq eff v src "configured" st "ok"))
+             (T
+              (setq eff def src "forced_safe" st "error"
+                    diag (list (strcat "runtime_settings: locked setting '" k "' unsafe/invalid override rejected (configured value '" (if v v "") "'); conservative value retained")))
+              (setq errs (cons (car diag) errs)))))
+          ((eq policy 'direction)
+           (cond
+             ((not present)
+              (setq eff nil src "unresolved" st "unresolved"
+                    diag (list (strcat "runtime_settings: conversion direction '" k "' is missing; unresolved until an explicit valid selection or correction")))
+              (setq unresolved (cons k unresolved)))
+             (ok
+              (setq eff v src "configured" st "ok"))
+             (T
+              (setq eff nil src "unresolved" st "unresolved"
+                    diag (list (strcat "runtime_settings: conversion direction '" k "' is empty or invalid; unresolved until an explicit valid selection or correction")))
+              (setq unresolved (cons k unresolved)))))
+          (T
+           (cond
+             ((not present)
+              (setq eff def src "default" st "ok"))
+             (ok
+              (setq eff v src "configured" st "ok"))
+             ((eq typ 'canonfile)
+              (setq eff def src "forced_canonical" st "error"
+                    diag (list (strcat "runtime_settings: noncanonical configuration filename rejected for '" k "'; canonical file preserved, no alternative file access authorized")))
+              (setq errs (cons (car diag) errs)))
+             (T
+              (setq eff def src "default" st "warning"
+                    diag (list (strcat "runtime_settings: invalid value for '" k "'; approved default used")))
+              (setq warns (cons (car diag) warns))))))
+        (setq entries (cons (list (cons 'key k)
+                                  (cons 'section sec-nm)
+                                  (cons 'name (substr k (+ 2 idx)))
+                                  (cons 'configured (if present v nil))
+                                  (cons 'value eff)
+                                  (cons 'source src)
+                                  (cons 'status st)
+                                  (cons 'locked (nth 5 sp))
+                                  (cons 'policy policy)
+                                  (cons 'required (nth 4 sp))
+                                  (cons 'explicit (nth 7 sp))
+                                  (cons 'diagnostics diag))
+                          entries)))
+      ;; Duplicate manifest preference consistency (paths vs integrity).
+      (setq m1 (MC:--sect-val (MC:--sect-find secs "paths") "manifest_file"))
+      (setq m2 (MC:--sect-val (MC:--sect-find secs "integrity") "manifest_file"))
+      (if (and m1 m2 (/= m1 m2))
+        (setq errs (cons "runtime_settings: paths/manifest_file and integrity/manifest_file disagree; canonical manifest file preserved" errs)))
+      ;; Operation-specific confirmation/approval requests are only requests.
+      ;; No configuration value supplies actual user authorization.
+      (setq inc-req nil blk-req nil)
+      (foreach ent2 entries
+        (if (= (cdr (assoc 'key ent2)) "conversion/include_unclassified")
+          (if (= (cdr (assoc 'value ent2)) "on") (setq inc-req T)))
+        (if (= (cdr (assoc 'key ent2)) "block_definitions/convert_block_definition_text")
+          (if (= (cdr (assoc 'value ent2)) "on") (setq blk-req T))))
+      (list (cons 'status (cond (errs "error")
+                                ((if unresolved T nil) "unresolved")
+                                (T "ok")))
+            (cons 'ordinary_status (if errs "error" "ok"))
+            (cons 'errors (reverse errs))
+            (cons 'warnings (reverse warns))
+            (cons 'settings (reverse entries))
+            (cons 'unresolved (reverse unresolved))
+            (cons 'policy_pending nil)
+            (cons 'include_unclassified_requested (if inc-req T nil))
+            (cons 'include_unclassified_confirmation_required (if inc-req T nil))
+            (cons 'include_unclassified_authorized nil)
+            (cons 'block_definition_modification_requested (if blk-req T nil))
+            (cons 'block_definition_approval_required (if blk-req T nil))
+            (cons 'block_definition_modification_authorized nil)
+            (cons 'reference_processing_allowed nil)
+            (cons 'reference_data_ready nil)
+            (cons 'integrity_verified nil)
+            (cons 'conversion_ready nil)
+            (cons 'note "pure standalone runtime validation integrated by the session-validation aggregate; session semantic readiness and cross-file checks are performed by M04-D aggregate"))))
+)
+
+;;; ---------------------------------------------------------------------------
 ;;; SECTION 4 - M00 Minimal session controller and event buffer
 ;;; ---------------------------------------------------------------------------
 
@@ -376,6 +1738,8 @@
     (cons 'paths nil)
     (cons 'reference_folder nil)
     (cons 'config nil)
+    (cons 'validation (MC:--validation-state "not_run"))
+    (cons 'reference_data_ready nil)
     (cons 'events nil))
 )
 
@@ -421,19 +1785,84 @@
   out
 )
 
-;;; Readiness of required configuration: every spec from MC:--config-file-specs
-;;; must exist in session config AND have parse status exactly "ok".
-(defun MC:--required-config-ok-p (sess / ok spec entry)
-  (setq ok T)
-  (if (null sess)
-    (setq ok nil)
-    (foreach spec (MC:--config-file-specs)
-      (setq entry (cdr (assoc (car spec) (cdr (assoc 'config sess)))))
-      (if (null entry)
-        (setq ok nil)
-        (if (not (equal (cdr (assoc 'status entry)) "ok"))
-          (setq ok nil)))))
-  (if ok T nil)
+;;; Require a nonempty, proper association list with unique symbol keys.
+;;; Check the spine before using assoc on supplied session/config data.
+(defun MC:--session-alist-p (items / ok item keys)
+  (setq ok (not (atom items)))
+  (while (and ok items)
+    (setq ok (and (not (atom items))
+                  (not (atom (setq item (car items))))
+                  (eq (type (car item)) 'SYM)
+                  (not (member (car item) keys))))
+    (if ok (setq keys (cons (car item) keys) items (cdr items))))
+  ok
+)
+
+;;; Check proper list spines before length, foreach or positional access.
+(defun MC:--proper-list-p (v)
+  (while (not (atom v)) (setq v (cdr v)))
+  (null v)
+)
+
+(defun MC:--string-list-p (v / item ok)
+  (setq ok (MC:--proper-list-p v))
+  (if ok (foreach item v (if (not (MC:--str-p item)) (setq ok nil))))
+  ok
+)
+
+(defun MC:--source-line-p (v)
+  (and (eq (type v) 'INT) (> v 0))
+)
+
+(defun MC:--raw-section-ok-p (sec spec / name kv records count item seen ok)
+  (setq ok (and (MC:--session-alist-p sec)
+                (MC:--str-p (setq name (cdr (assoc 'name sec))))
+                (/= name "") (= name (MC:--lower name))
+                (MC:--source-line-p (cdr (assoc 'line sec)))
+                (assoc 'kv sec) (assoc 'records sec)
+                (MC:--proper-list-p (setq kv (cdr (assoc 'kv sec))))
+                (MC:--proper-list-p (setq records (cdr (assoc 'records sec))))))
+  (if ok
+    (progn
+      (setq count (cdr (assoc name (nth 4 spec))))
+      (if (if count kv records) (setq ok nil))
+      (foreach item kv
+        (setq ok (and ok (MC:--proper-list-p item) (= (length item) 3)
+                      (MC:--str-p (car item)) (MC:--key-name-valid-p (car item))
+                      (not (member (car item) seen)) (MC:--str-p (cadr item))
+                      (MC:--source-line-p (caddr item))))
+        (if ok (setq seen (cons (car item) seen))))
+      (foreach item records
+        (setq ok (and ok (MC:--proper-list-p item) (= (length item) 2)
+                      (MC:--string-list-p (car item)) (= (length (car item)) count)
+                      (MC:--source-line-p (cadr item)))))))
+  ok
+)
+
+(defun MC:--raw-payload-ok-p (entry spec / sections sec seen name ok)
+  (setq ok (and (MC:--session-alist-p entry)
+                (equal (cdr (assoc 'status entry)) "ok")
+                (MC:--str-p (cdr (assoc 'path entry)))
+                (assoc 'errors entry) (null (cdr (assoc 'errors entry)))
+                (assoc 'warnings entry) (MC:--string-list-p (cdr (assoc 'warnings entry)))
+                (assoc 'sections entry)
+                (MC:--proper-list-p (setq sections (cdr (assoc 'sections entry))))))
+  (if ok
+    (foreach sec sections
+      (setq ok (and ok (MC:--raw-section-ok-p sec spec)
+                    (not (member (setq name (cdr (assoc 'name sec))) seen))))
+      (if ok (setq seen (cons name seen)))))
+  ok
+)
+
+;;; Inspect only supplied M02 entries. Never bootstrap or depend on M03.
+(defun MC:--required-config-ok-p (sess / ok cfg spec)
+  (setq ok (and (MC:--session-alist-p sess)
+                (MC:--session-alist-p (setq cfg (cdr (assoc 'config sess))))))
+  (foreach spec (MC:--config-file-specs)
+    (if ok
+      (setq ok (MC:--raw-payload-ok-p (cdr (assoc (car spec) cfg)) spec))))
+  ok
 )
 
 ;;; Return one summary string per failing required config file, in spec order.
@@ -523,13 +1952,13 @@
 )
 
 (defun MC:--validate-reference-folder (folder / f)
-  (if (and folder (eq (type folder) 'STR) (/= (MC:--trim folder) ""))
+  (if (MC:--approved-path-p folder)
     (progn
       (setq f (MC:--dir-with-sep (MC:--trim folder)))
       (if (MC:--dir-exists-p f)
         (cons f nil)
         (cons nil (strcat "reference folder is not an existing folder: " folder))))
-    (cons nil "reference folder is empty"))
+    (cons nil "Reference folder is invalid or lacks local path approval."))
 )
 
 (defun MC:--select-reference-folder (default / ov suggestion res input ovp rootn)
@@ -553,16 +1982,19 @@
              (setq suggestion (car res)))))
         (MC:--log-event "warning" "M01"
           (strcat "Ignoring invalid machine-local reference-folder override: " (cdr res)) nil))))
-  (initget "Cancel")
-  (setq input (getstring T (strcat "\nReference folder [default: " suggestion "] (Cancel): ")))
+  (setq input (vl-catch-all-apply 'getstring (list T (strcat "\nReference folder [default: " suggestion "] (Cancel): "))))
   (cond
-    ((null input)
-     (cons nil "reference folder selection cancelled"))
+    ((vl-catch-all-error-p input) (cons nil "reference folder selection interrupted"))
+    ((null input) (MC:--validate-reference-folder suggestion))
     ((= (MC:--lower (MC:--trim input)) "cancel")
      (cons nil "reference folder selection cancelled"))
     ((= (MC:--trim input) "")
      (MC:--validate-reference-folder suggestion))
     (T
+     ;; getstring can double typed backslashes. Decode that representation
+     ;; only after a drive prefix; the resulting path still needs approval.
+     (if (and (> (strlen input) 3) (= (substr input 2 3) ":\\\\"))
+       (setq input (MC:--join-strings (MC:--split input "\\\\") "\\")))
      (MC:--validate-reference-folder input)))
 )
 
@@ -590,12 +2022,17 @@
           (MC:--log-event "info" "M01" (strcat "Reference folder selected: " folder) nil)
           (MC:--load-raw-config)
           (setq fails (MC:--required-config-failures MC:*session*))
+          (if (and (null fails) (not (MC:--required-config-ok-p MC:*session*)))
+            (setq fails (list "Malformed M02 configuration payload.")))
           (if fails
             (progn
               (MC:--log-event "error" "M01"
                 (strcat "Required configuration invalid: " (MC:--join-strings fails "; ")) nil)
               (setq MC:*session* (MC:--assoc-set MC:*session* 'status "error")))
-            (setq MC:*session* (MC:--assoc-set MC:*session* 'status "ok")))))))
+            (progn
+              ;; Raw readiness is independent of the subsequent semantic result.
+              (setq MC:*session* (MC:--assoc-set MC:*session* 'status "ok"))
+              (MC:--validate-session-config MC:*session*)))))))
   MC:*session*
 )
 
@@ -615,9 +2052,132 @@
 
 (defun MC:session-ready-p ()
   (if (null MC:*session*) (MC:--bootstrap))
-  (if (and (= (cdr (assoc 'status MC:*session*)) "ok")
-           (MC:--required-config-ok-p MC:*session*))
+  (if (and (MC:--required-config-ok-p MC:*session*)
+           (equal (cdr (assoc 'status MC:*session*)) "ok"))
     T nil)
+)
+
+;;; M03 semantic validation results and report (stored separately from M02).
+(defun MC:validation-result ( / sess)
+  (setq sess (MC:session))
+  (if (MC:--required-config-ok-p sess)
+    (cdr (assoc 'validation sess))
+    (MC:--validation-state "not_run"))
+)
+
+;;; True only when M03 semantic validation passed (M03-only meaning).
+(defun MC:semantic-config-valid-p ( / res)
+  (setq res (MC:validation-result))
+  (if res
+    (if (equal (cdr (assoc 'm03_status res)) "ok") T nil)
+    nil)
+)
+
+;;; Complete semantic readiness: valid raw prerequisites, M03 ok, M04 ok,
+;;; consistency ok and no unresolved mandatory runtime preference.
+(defun MC:semantic-ready-p ( / sess res)
+  (setq sess (MC:session))
+  (if (and (MC:--required-config-ok-p sess)
+           (equal (cdr (assoc 'status sess)) "ok"))
+    (progn
+      (setq res (cdr (assoc 'validation sess)))
+      (if (and res (equal (cdr (assoc 'status res)) "ok"))
+        (if (cdr (assoc 'semantic_ready res)) T nil)
+        nil))
+    nil)
+)
+
+;;; Internal accessor: reads stored runtime result; never bootstraps.
+;;; Returns nil unless raw prerequisites are valid and raw session status is
+;;; ok, so stale/forced data is not exposed after reset or failed reload.
+(defun MC:--settings-get (sess key / res m04 ent e val-ok)
+  (setq val-ok (and (MC:--required-config-ok-p sess)
+                    (equal (cdr (assoc 'status sess)) "ok")))
+  (setq ent nil)
+  (if val-ok
+    (progn
+      (setq res (cdr (assoc 'validation sess)))
+      (setq m04 (if res (cdr (assoc 'm04 res)) nil))
+      (if m04
+        (foreach e (cdr (assoc 'settings m04))
+          (if (equal (cdr (assoc 'key e)) key) (setq ent e))))))
+  ent
+)
+
+;;; Public accessor for the runtime validation result (nil when not run or
+;;; when raw prerequisites/status are not valid). Forced-safe and unresolved
+;;; entries remain inspectable when raw readiness is valid.
+(defun MC:settings-result ( / sess res)
+  (setq sess (MC:session))
+  (if (and (MC:--required-config-ok-p sess)
+           (equal (cdr (assoc 'status sess)) "ok"))
+    (progn
+      (setq res (cdr (assoc 'validation sess)))
+      (if res (cdr (assoc 'm04 res)) nil))
+    nil)
+)
+
+;;; Public setting accessor by canonical "section/key" string.
+;;; Returns the effective-setting entry alist or nil when missing/not run.
+;;; source = configured | default | forced_safe | forced_canonical | unresolved
+;;; status = ok | warning | error | unresolved; forced-safe is never proof of
+;;; configuration validity and never operation authorization.
+(defun MC:setting-get (key / sess)
+  (setq sess (MC:session))
+  (MC:--settings-get sess key)
+)
+
+;;; Stage 3.3: reference data, integrity verification and conversion remain
+;;; unavailable and unauthorized, so conversion readiness is always nil.
+(defun MC:conversion-ready-p ()
+  nil
+)
+
+(defun MC:validation-report ( / res lines r m e v)
+  (setq res (MC:validation-result))
+  (setq lines nil)
+  (if (or (null res) (equal (cdr (assoc 'status res)) "not_run"))
+    (setq lines (list "Validation : not run (raw configuration prerequisites not satisfied)"))
+    (progn
+      (setq lines
+        (list (strcat "Combined validation : " (cdr (assoc 'status res)))
+              (strcat "M03 semantic validation : " (cdr (assoc 'm03_status res)))
+              (strcat "M04 runtime validation : " (cdr (assoc 'm04_status res)))))
+      (foreach m '(schema pairs rules manifest)
+        (setq r (cdr (assoc m res)))
+        (if r
+          (progn
+            (setq lines (cons (strcat "  " (vl-symbol-name m) " : " (cdr (assoc 'status r))
+                                      " (errors " (itoa (length (cdr (assoc 'errors r))))
+                                      ", warnings " (itoa (length (cdr (assoc 'warnings r)))) ")")
+                              lines))
+            (foreach e (cdr (assoc 'errors r))
+              (setq lines (cons (strcat "    error: " e) lines)))
+            (foreach e (cdr (assoc 'warnings r))
+              (setq lines (cons (strcat "    warning: " e) lines))))))
+      (setq r (cdr (assoc 'm04 res)))
+      (if r
+        (progn
+          (foreach e (cdr (assoc 'errors r))
+            (setq lines (cons (strcat "    M04 error: " e) lines)))
+          (foreach e (cdr (assoc 'warnings r))
+            (setq lines (cons (strcat "    M04 warning: " e) lines)))
+          (foreach e (cdr (assoc 'unresolved r))
+            (setq lines (cons (strcat "    unresolved mandatory preference: " e) lines)))))
+      (setq r (cdr (assoc 'consistency res)))
+      (if r
+        (progn
+          (setq lines (cons (strcat "Cross-file consistency : " (cdr (assoc 'status r))) lines))
+          (foreach e (cdr (assoc 'errors r))
+            (setq lines (cons (strcat "    consistency error: " e) lines)))))
+      (setq lines (cons (strcat "Complete semantic readiness : " (if (cdr (assoc 'semantic_ready res)) "yes" "no")) lines))
+      (setq lines (cons (strcat "Production schema configured : " (if (cdr (assoc 'schema_configured res)) "yes" "no")) lines))
+      (setq lines (cons (strcat "Reference processing allowed : " (if (cdr (assoc 'reference_processing_allowed res)) "yes" "no")) lines))
+      (setq lines (cons (strcat "Reference data ready : " (if (cdr (assoc 'reference_data_ready res)) "yes" "no")) lines))
+      (setq lines (cons (strcat "Integrity verified : " (if (cdr (assoc 'integrity_verified res)) "yes" "no")) lines))
+      (setq lines (cons (strcat "Conversion ready : " (if (cdr (assoc 'conversion_ready res)) "yes" "no")) lines))
+      (setq lines (reverse lines))))
+  lines
 )
 
 (defun MC:reference-folder ()
@@ -665,7 +2225,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.2 core skeleton")
+                            " - Stage 3.3 semantic validation development (M03/M04)")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -679,6 +2239,16 @@
                             (if (cdr (assoc 'reference_folder sess))
                               (cdr (assoc 'reference_folder sess))
                               "<not selected>"))
+                    lines))
+  (setq lines (cons (strcat "Semantic validation : "
+                            (if (cdr (assoc 'validation sess))
+                              (cdr (assoc 'status (cdr (assoc 'validation sess))))
+                              "not_run"))
+                    lines))
+  (setq lines (cons (strcat "Semantic ready : "
+                            (if (and (cdr (assoc 'validation sess))
+                                     (cdr (assoc 'semantic_ready (cdr (assoc 'validation sess)))))
+                              "yes" "no"))
                     lines))
   (if paths
     (foreach p (list (cons "Database" 'database)
@@ -713,5 +2283,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.2 loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.3 (M03/M04 semantic validation development) loaded. Command: MC")
 (princ)
