@@ -16,11 +16,28 @@
 #   - The project root itself is resolved relative to the loaded LISP file.
 #
 # LOADING RULES
-#   - Missing key      -> built-in default is used (no error).
-#   - Unknown key      -> ignored, warning logged.
-#   - Invalid value    -> built-in default is used, warning logged.
-#   - Locked key set to a non-default value -> value is REJECTED, forced to
-#     the safe default, and a warning is logged.
+#   - [meta] is REQUIRED: missing, empty or invalid format_version (only 1
+#     is supported) or data_class (must be runtime) is a semantic ERROR.
+#   - Missing ordinary optional setting -> approved built-in default is used
+#     (no error). Built-in defaults are the shipped values of this template.
+#   - Unknown key / unknown section -> ignored, warning logged.
+#   - Invalid ordinary configurable value -> approved built-in default is used,
+#     warning logged (never silently corrected in the file).
+#   - Required metadata violations -> semantic ERROR, no default applies.
+#   - Missing, empty, invalid or unsafe LOCKED setting -> semantic ERROR and a
+#     conservative effective value is retained; the error is never downgraded
+#     to a warning, and a safe effective value never conceals the violation.
+#   - Conversion direction: missing, empty or invalid values remain UNRESOLVED
+#     until an explicit valid selection/correction is made. No direction is
+#     ever substituted silently; ASTM and ASME are separate domains.
+#   - Explicit confirmation or approval (include_unclassified, block-definition
+#     text) cannot be supplied merely by setting a configuration value to on;
+#     the required confirmation dialog/approval is always enforced separately.
+#   - Path preferences (including reference_folder) are untrusted preferences,
+#     not filesystem authorization; E9 path safeguards remain in force.
+#   - Runtime configuration cannot silently redirect configuration files that
+#     were already loaded by M02: the canonical filenames are fixed, and a
+#     conflicting path preference is a semantic ERROR (never a new file load).
 #   - LOCKED KEYS (safety invariants, cannot be changed by configuration):
 #       matching/allow_ambiguous_autoconvert   = off
 #       matching/allow_unmatched_autoconvert   = off
@@ -28,6 +45,7 @@
 #       block_definitions/require_explicit_approval = on
 #       integrity/hash_algorithm               = SHA-256
 #       safety/network_access                  = disabled
+#       conversion/confirm_include_unclassified = on
 # =============================================================================
 
 [meta]
@@ -54,13 +72,20 @@ tests_folder = Tests
 # [conversion]  -  defaults shown when the main dialog opens
 # -----------------------------------------------------------------------------
 [conversion]
-default_direction = EN_TO_ASTM          # EN_TO_ASTM | ASTM_TO_EN
-default_mode = REVIEW_INDIVIDUALLY      # CONVERT_ALL | REVIEW_INDIVIDUALLY
-default_scope = ENTIRE_DRAWING          # ENTIRE_DRAWING | SELECTED_OBJECTS
-default_material_category = ALL         # STAINLESS | CARBON | ALL
-default_component_category = ALL        # PLATES | FLANGES | FASTENERS | PIPES_BARS | FITTINGS | ALL
-include_unclassified = off              # DEFAULT OFF. Requires explicit confirmation to enable.
-confirm_include_unclassified = on       # LOCKED on: confirmation dialog always required.
+# EN_TO_ASTM | EN_TO_ASME | ASTM_TO_EN | ASME_TO_EN
+default_direction = EN_TO_ASTM
+# CONVERT_ALL | REVIEW_INDIVIDUALLY
+default_mode = REVIEW_INDIVIDUALLY
+# ENTIRE_DRAWING | SELECTED_OBJECTS
+default_scope = ENTIRE_DRAWING
+# STAINLESS | CARBON | ALL
+default_material_category = ALL
+# PLATES | FLANGES | FASTENERS | PIPES_BARS | FITTINGS | ALL
+default_component_category = ALL
+# DEFAULT OFF. Requires explicit confirmation to enable.
+include_unclassified = off
+# LOCKED on: confirmation dialog always required.
+confirm_include_unclassified = on
 
 # -----------------------------------------------------------------------------
 # [normalization]  -  COMPARISON KEY ONLY
@@ -82,9 +107,12 @@ fullwidth_to_ascii = on
 [matching]
 boundary_aware = on
 longest_match_first = on
-require_unique_counterpart = on         # LOCKED on
-allow_ambiguous_autoconvert = off       # LOCKED off
-allow_unmatched_autoconvert = off       # LOCKED off
+# LOCKED on
+require_unique_counterpart = on
+# LOCKED off
+allow_ambiguous_autoconvert = off
+# LOCKED off
+allow_unmatched_autoconvert = off
 
 # -----------------------------------------------------------------------------
 # [block_definitions]  -  static TEXT/MTEXT inside shared block definitions
@@ -96,7 +124,8 @@ allow_unmatched_autoconvert = off       # LOCKED off
 # -----------------------------------------------------------------------------
 [block_definitions]
 convert_block_definition_text = off
-require_explicit_approval = on          # LOCKED on
+# LOCKED on
+require_explicit_approval = on
 
 # -----------------------------------------------------------------------------
 # [attributes]  -  individual block attributes
@@ -117,9 +146,11 @@ skip_constant_attributes = on
 # as INFORMATION ONLY and are never presented as cryptographic proof.
 # -----------------------------------------------------------------------------
 [integrity]
-hash_algorithm = SHA-256                # LOCKED
+# LOCKED
+hash_algorithm = SHA-256
 verify_before_read = on
-on_mismatch = abort                     # abort | warn
+# abort | warn
+on_mismatch = abort
 manifest_file = reference_manifest.txt
 
 # -----------------------------------------------------------------------------
@@ -129,7 +160,8 @@ manifest_file = reference_manifest.txt
 write_txt = on
 write_csv = on
 write_preview_file = on
-recovery_journal = off                  # opt-in; written before apply; never auto-replayed
+# opt-in; written before apply; never auto-replayed
+recovery_journal = off
 
 # -----------------------------------------------------------------------------
 # [ui]
@@ -144,7 +176,8 @@ list_line_width = 132
 [safety]
 undo_group = on
 session_backup = on
-network_access = disabled               # LOCKED: no internet access exists in the application
+# LOCKED: no internet access exists in the application
+network_access = disabled
 
 # =============================================================================
 # END OF runtime_settings.txt
