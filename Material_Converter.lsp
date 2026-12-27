@@ -206,7 +206,7 @@
        (cons root nil)
        (cons nil (strcat "*MC:project-root* does not point to a valid Material_Converter project root (Database/reference_schema.txt not found): " root))))
     (T
-     (cons nil "Project root not established. Set *MC:load-path* to the full path of Material_Converter.lsp (or *MC:project-root* to the project folder) before loading, e.g. (setq *MC:load-path* \"<project-folder>/Material_Converter.lsp\") then (load *MC:load-path*)."))))
+     (cons nil "Project root not established. Set *MC:load-path* to the full path of Material_Converter.lsp (or *MC:project-root* to the project folder) before loading, e.g. (setq *MC:load-path* \"<project-folder>/Material_Converter.lsp\") then (load *MC:load-path*).")))
 )
 
 (defun MC:--build-paths (root / db tests)
