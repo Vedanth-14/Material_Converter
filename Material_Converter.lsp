@@ -193,14 +193,14 @@
   (setq lp *MC:load-path*)
   (setq pr *MC:project-root*)
   (cond
-    ((and lp (stringp lp) (/= (MC:--trim lp) ""))
+    ((and lp (eq (type lp) 'STR) (/= (MC:--trim lp) ""))
      (setq root (if (MC:--dir-exists-p lp)
                   (MC:--dir-with-sep lp)
                   (MC:--dir-with-sep (vl-filename-directory lp))))
      (if (MC:--root-looks-valid-p root)
        (cons root nil)
        (cons nil (strcat "*MC:load-path* does not point to a valid Material_Converter project root (Database/reference_schema.txt not found): " (if root root lp)))))
-    ((and pr (stringp pr) (/= (MC:--trim pr) ""))
+    ((and pr (eq (type pr) 'STR) (/= (MC:--trim pr) ""))
      (setq root (MC:--dir-with-sep (MC:--trim pr)))
      (if (MC:--root-looks-valid-p root)
        (cons root nil)
@@ -471,7 +471,7 @@
 ;;; separator (e.g. "c:\\projects\\folder"), or nil when the path cannot be
 ;;; normalized reliably (empty, relative, UNC, malformed drive).
 (defun MC:--path-norm (path / s c drive rest segs stack seg)
-  (setq s (if (stringp path) (MC:--trim path) ""))
+  (setq s (if (eq (type path) 'STR) (MC:--trim path) ""))
   (if (= s "")
     nil
     (progn
@@ -519,11 +519,11 @@
 
 (defun MC:--reference-override ( / ov)
   (setq ov (getenv "MC_REFERENCE_OVERRIDE"))
-  (if (and ov (stringp ov) (/= (MC:--trim ov) "")) (MC:--trim ov) nil)
+  (if (and ov (eq (type ov) 'STR) (/= (MC:--trim ov) "")) (MC:--trim ov) nil)
 )
 
 (defun MC:--validate-reference-folder (folder / f)
-  (if (and folder (stringp folder) (/= (MC:--trim folder) ""))
+  (if (and folder (eq (type folder) 'STR) (/= (MC:--trim folder) ""))
     (progn
       (setq f (MC:--dir-with-sep (MC:--trim folder)))
       (if (MC:--dir-exists-p f)
