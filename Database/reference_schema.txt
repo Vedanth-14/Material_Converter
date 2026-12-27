@@ -1,0 +1,326 @@
+# =============================================================================
+# Material_Converter  -  Database/reference_schema.txt   (PRODUCTION)
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : production
+# SHIPPED STATUS : unconfigured template
+# STATUS VALUES  : unconfigured | verified
+#                  unconfigured = template only; conversion is blocked
+#                  verified     = user has checked the extracted data
+#                  (the application never sets "verified" on its own)
+#
+# PURPOSE
+#   This file tells the application WHERE the reference DWGs are, WHICH
+#   layout and native AutoCAD TABLE to read, WHICH column holds WHICH field,
+#   and WHICH fields may be used to establish EN <-> ASTM and EN <-> ASME
+#   relationships. ASTM and ASME are SEPARATE sides and cannot be substituted
+#   for one another.
+#
+#   This file contains NO material designations and NO engineering
+#   equivalencies. It is a map, not data.
+#
+# READ THIS BEFORE EDITING
+#   1. Common text-file conventions are documented in Database/README.txt.
+#   2. All example sections below are commented out with '#' on purpose.
+#      The application treats a missing/disabled section as "not configured"
+#      and refuses to convert. It will never guess a table or a column.
+#   3. On the office computer, run the Table Inspector (Stage 3) on each
+#      reference DWG, read its report, then fill in real values here.
+#   4. All file values are RELATIVE to the reference DWG folder selected by
+#      the user (or to Database/Reference_DWGs by default). Never use an
+#      absolute machine path in this file.
+#   5. status must be set to "verified" by the user after checking the
+#      extracted data. Conversion is blocked while status = unconfigured.
+#      Allowed status values: unconfigured | verified.
+#   6. READ-ONLY INPUTS: Reference DWGs are read-only inputs. The application
+#      must never modify, save, overwrite, or SaveAs any reference DWG.
+#      Hash verification does not replace this read-only application policy.
+# =============================================================================
+
+[meta]
+format_version = 1
+schema_id = PRODUCTION_UNCONFIGURED
+data_class = production
+status = unconfigured
+description = Production reference schema template. Configure on the office computer after running the Table Inspector. Do not invent entries.
+
+# -----------------------------------------------------------------------------
+# [integrity]  -  reference file integrity policy
+# -----------------------------------------------------------------------------
+# hash_algorithm     : SHA-256 (verified where the platform provides it;
+#                      if SHA-256 is unavailable the application reports the
+#                      limitation and records size+timestamp as INFORMATION
+#                      ONLY - never as cryptographic proof)
+# manifest_file      : relative to this Database folder
+# verify_before_read : on | off   (production default: on)
+# on_mismatch        : abort | warn
+#                      abort = stop before reading a changed/unlisted file
+#                      warn  = report and continue (not recommended)
+#
+# REFERENCE DWG READ-ONLY POLICY
+#   Reference DWGs are read-only inputs. The application must never modify,
+#   save, overwrite, or SaveAs any reference DWG.
+#   Hash verification does not replace this read-only application policy.
+#
+# MANIFEST LOOKUP RULES (record format: see reference_manifest.txt)
+#   - A concrete reference filename must match its manifest entry EXACTLY.
+#   - Folder mode: if a reference_set "file" uses wildcards (* or ?), the
+#     matching DWGs are enumerated and a SEPARATE manifest entry is required
+#     for EVERY file that is used.
+#   - A DWG that matches the pattern but is absent from the manifest is NEVER
+#     read.
+#   - A manifest entry that refers to an unknown, disabled or mismatched
+#     reference set is REJECTED and reported.
+#   - Files are never associated by filename similarity.
+#
+# HASH AND FILE-READ FAILURE DEFAULTS (safe defaults - never weakened)
+#   - With verify_before_read = on, a manifest entry with sha256 = "-"
+#     (hash not computed) ABORTS loading by default.
+#   - A hash mismatch ABORTS loading by default (on_mismatch = abort).
+#   - A missing, unreadable, locked, corrupt or inaccessible reference DWG is
+#     REPORTED and is never silently skipped or treated as valid.
+#   - on_mismatch = warn exists for explicit user opt-in only; it never
+#     changes the defaults above and is not recommended.
+# -----------------------------------------------------------------------------
+[integrity]
+hash_algorithm = SHA-256
+manifest_file = reference_manifest.txt
+verify_before_read = on
+on_mismatch = abort
+
+# -----------------------------------------------------------------------------
+# [manual_pairing]  -  manual material pairing policy
+# -----------------------------------------------------------------------------
+# Used ONLY when no reliable automatic key exists. Pairs are created, edited
+# and deleted by the user; the application never proposes an equivalence.
+#
+# pair_file                  : relative to this Database folder
+# allow_free_text_override   : off = user picks only designations that exist
+#                              in the extracted reference records.
+#                              on  = free typing allowed, always flagged with
+#                              a warning and recorded as a manual override.
+# conflict_policy            : flag = a manual pair that conflicts with an
+#                              automatic pair is reported, never silently
+#                              resolved by the software.
+#
+# MANUAL-PAIR LOAD-TIME VALIDATION (record format: see manual_pairs.txt)
+#   - ref_en must resolve to an ENABLED reference set with side = EN.
+#   - ref_astm must resolve to an ENABLED reference set with side = ASTM or
+#     ASME, as appropriate to the actual target dataset.
+#   - Both referenced sets must have the SAME material_class as the pair.
+#   - Unknown, disabled, wrong-side or wrong-class references cause the pair
+#     to be REJECTED and reported.
+#   - A "-" reference is permitted ONLY when allow_free_text_override = on.
+#     When it is off, a record containing "-" is rejected.
+#   - Duplicate identical ACTIVE pairs with different pair IDs are flagged as
+#     duplicate configuration and are NOT counted as separate valid matches.
+#   - Conflicting ACTIVE pairs remain AMBIGUOUS; conflicts are never resolved
+#     by choosing the first record.
+#   - MANUAL provenance is kept separate from automatically derived matches;
+#     AUTO matches are never stored as manual pairs.
+#
+#   A manual pair is user-approved local mapping data. It is not, by itself,
+#   a verified engineering equivalency. It must not be represented as an
+#   approved or verified engineering equivalency without authorization from
+#   the responsible data owner.
+# -----------------------------------------------------------------------------
+[manual_pairing]
+enabled = on
+pair_file = manual_pairs.txt
+allow_free_text_override = off
+conflict_policy = flag
+
+# =============================================================================
+# REFERENCE SET DEFINITIONS
+# =============================================================================
+# One [reference_set:<id>] section per reference table to read.
+# <id> is a short identifier: letters, digits, underscore. Unique.
+#
+# KEYS
+#   side            : EN | ASTM | ASME   (required)
+#                     EN, ASTM and ASME are SEPARATE sides. ASTM and ASME are
+#                     not interchangeable labels; a reference set belongs to
+#                     exactly one of them.
+#   material_class  : carbon | stainless (required)
+#   file            : DWG file name relative to the reference folder.
+#                     Wildcards * and ? are allowed for folder mode.
+#   layout          : * (all layouts) or an exact layout name
+#   table_select    : title_contains | index
+#   table_match     : text that must appear in the table title
+#                     (used when table_select = title_contains)
+#   table_index     : 1-based table number in the layout, in creation order
+#                     (used when table_select = index)
+#   header_row      : 1-based row number of the header row
+#   data_start_row  : 1-based first data row (usually header_row + 1)
+#   data_end_row    : auto | <number>   (auto = last row of the table)
+#   enabled         : on | off
+#
+# NOTE ON table_index: index order is AutoCAD's table creation order and can
+# change if a table is recreated. Prefer title_contains where possible.
+#
+# SUPPORTED PRODUCTION REFERENCE SETS (four separate DWGs, one per set)
+#   EN   + carbon
+#   EN   + stainless
+#   ASME + carbon
+#   ASME + stainless
+#   Define one [reference_set:<id>] per combination actually used. This
+#   template ships with NO reference sets configured and makes no claim that
+#   any office DWG exists or is present.
+#
+# SYNTHETIC EXAMPLE ONLY (NOT REAL DATA) - commented out on purpose:
+#
+# [reference_set:en_carbon]
+# side = EN
+# material_class = carbon
+# file = EN_Carbon_Reference.dwg
+# layout = *
+# table_select = title_contains
+# table_match = EN CARBON STEEL
+# header_row = 1
+# data_start_row = 2
+# data_end_row = auto
+# enabled = off
+#
+# [reference_set:asme_carbon]
+# side = ASME
+# material_class = carbon
+# file = ASME_Carbon_Reference.dwg
+# layout = *
+# table_select = title_contains
+# table_match = ASME CARBON STEEL
+# header_row = 1
+# data_start_row = 2
+# data_end_row = auto
+# enabled = off
+
+# =============================================================================
+# COLUMN MAPPING
+# =============================================================================
+# One [columns:<reference_set_id>] section for each enabled reference set.
+#
+# KEYS
+#   column_mode : index | header
+#                 index  -> values below are 1-based column numbers
+#                 header -> values below are exact header cell texts
+#   designation : REQUIRED. The material designation cell.
+#   description : optional. Free description / component description text.
+#   uns         : optional. UNS or other standard identifier column.
+#   cross_ref   : optional. Column that explicitly names the counterpart
+#                 designation on the other side (used by join strategy
+#                 explicit_cross_reference).
+#   extra_<name>: any number of additional columns, kept as extra fields.
+#
+# Field names are lowercase letters, digits, underscore. A field used in a
+# [join] section must be declared here (or be "designation").
+#
+# SYNTHETIC EXAMPLE ONLY - commented out on purpose:
+#
+# [columns:en_carbon]
+# column_mode = index
+# designation = 1
+# description = 2
+# uns = 3
+# cross_ref = 4
+
+# =============================================================================
+# AUTOMATIC JOIN DEFINITIONS  (EN <-> ASTM and EN <-> ASME across SEPARATE
+# DWG files)
+# =============================================================================
+# One [join:<id>] section per automatic relationship rule. Joins are tried in
+# the order declared (lower order value first). A join is accepted ONLY if it
+# yields EXACTLY ONE counterpart. Zero -> UNMATCHED. Duplicates / many-to-one
+# / conflicting counterparts -> AMBIGUOUS. Never position- or row-based.
+#
+# ASTM AND ASME ARE SEPARATE SIDES. They cannot be substituted for one
+# another: an EN set joins to an ASTM set or to an ASME set, never to both
+# through the same to_set. Declare one [join:<id>] per target side (see the
+# EN-to-ASTM and EN-to-ASME examples below).
+#
+# KEYS
+#   order                     : integer, evaluation order (1 = first)
+#   enabled                   : on | off
+#   strategy                  : explicit_cross_reference | shared_field |
+#                               field_to_field
+#       explicit_cross_reference : from_field value IS the counterpart
+#                                  designation on the other side
+#       shared_field             : the SAME field name exists on both sides
+#                                  and must be equal after comparison-key
+#                                  normalisation (e.g. uns, material_id)
+#       field_to_field           : from_field on the from side must equal
+#                                  to_field on the to side
+#   from_set                  : reference_set id
+#   from_field                : field name (or designation)
+#   to_set                    : reference_set id
+#   to_field                  : field name (or designation)
+#   require_unique            : on   (only "on" is accepted; "off" is rejected)
+#   material_class_must_match : on   (only "on" is accepted; "off" is rejected)
+#   allow_manual_fallback     : on | off
+#                               on  = if this join yields nothing, the user
+#                                     may create a manual pair for that item
+#   description               : free text
+#
+# IMPORTANT: do not declare a join on a field that does not exist in the
+# reference data. If no valid shared key exists, leave joins disabled and use
+# manual pairing instead.
+#
+# NOTE: from_set and to_set are reference_set ids. ASTM and ASME are separate
+# sides, so a join that targets an ASME set must name that ASME set as to_set.
+#
+# SYNTHETIC EXAMPLES ONLY (NOT REAL DATA) - commented out on purpose:
+#   EN-to-ASTM examples first, then EN-to-ASME examples.
+#
+# [join:en_carbon_to_astm_carbon]
+# order = 1
+# enabled = off
+# strategy = explicit_cross_reference
+# from_set = en_carbon
+# from_field = cross_ref
+# to_set = astm_carbon
+# to_field = designation
+# require_unique = on
+# material_class_must_match = on
+# allow_manual_fallback = on
+# description = SYNTHETIC EXAMPLE ONLY
+#
+# [join:en_carbon_shared_uns]
+# order = 2
+# enabled = off
+# strategy = shared_field
+# from_set = en_carbon
+# from_field = uns
+# to_set = astm_carbon
+# to_field = uns
+# require_unique = on
+# material_class_must_match = on
+# allow_manual_fallback = on
+# description = SYNTHETIC EXAMPLE ONLY
+#
+# [join:en_carbon_to_asme_carbon]
+# order = 3
+# enabled = off
+# strategy = explicit_cross_reference
+# from_set = en_carbon
+# from_field = cross_ref
+# to_set = asme_carbon
+# to_field = designation
+# require_unique = on
+# material_class_must_match = on
+# allow_manual_fallback = on
+# description = SYNTHETIC EXAMPLE ONLY
+#
+# [join:en_carbon_shared_uns_asme]
+# order = 4
+# enabled = off
+# strategy = shared_field
+# from_set = en_carbon
+# from_field = uns
+# to_set = asme_carbon
+# to_field = uns
+# require_unique = on
+# material_class_must_match = on
+# allow_manual_fallback = on
+# description = SYNTHETIC EXAMPLE ONLY
+
+# =============================================================================
+# END OF reference_schema.txt
+# =============================================================================

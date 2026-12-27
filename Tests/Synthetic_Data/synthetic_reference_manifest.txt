@@ -1,0 +1,121 @@
+# =============================================================================
+# Material_Converter  -  Tests/Synthetic_Data/synthetic_reference_manifest.txt
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : synthetic
+#
+# #############################################################################
+# ##  WARNING - SYNTHETIC / TEST-ONLY MANIFEST                             ##
+# ##  This file is for synthetic testing ONLY. It is NOT production data    ##
+# ##  and must never be shipped or used to resolve real material data.      ##
+# ##  It documents FUTURE synthetic reference DWGs only. None of the DWGs   ##
+# ##  listed below exist yet, and no hash listed below is a real hash.      ##
+# #############################################################################
+#
+# PURPOSE
+#   Manifest describing the synthetic reference DWG files that WILL be
+#   generated later for automated testing of the reference-extraction and
+#   matching workflow. All entries below are COMMENTED EXAMPLES showing the
+#   expected shape of a real entry.
+#
+#   No DWG file is created, generated or verified by this manifest, and no
+#   SHA-256 is computed or invented here.
+#
+# RECORD FORMAT (exactly 7 fields, same order as production
+# Database/reference_manifest.txt):
+#
+#   source_set_id | side | material_class | file | size_bytes | modified_utc | sha256
+#
+#   1 source_set_id : reference_set id from the synthetic reference schema
+#                     (syn_en_stainless | syn_astm_stainless here).
+#                     Must resolve to EXACTLY ONE configured reference set.
+#   2 side          : EN | ASTM | ASME. Must MATCH the side of that reference
+#                     set. ASTM and ASME are separate sides.
+#   3 material_class: carbon | stainless. Must MATCH the material_class of
+#                     that reference set (stainless for the synthetic sets).
+#   4 file          : concrete DWG file name relative to the reference folder
+#                     (no drive letter, no absolute path, no wildcards).
+#   5 size_bytes    : file size in bytes, a non-negative integer, MEASURED
+#                     from the created file.
+#   6 modified_utc  : last modified time in UTC, ISO 8601 with trailing "Z":
+#                     YYYY-MM-DDTHH:MM:SSZ, MEASURED from the created file.
+#   7 sha256        : 64 lowercase hex characters, or "-" when the digest has
+#                     not been computed yet.
+#                     "-" means NOT COMPUTED / NOT VERIFIED - it must never
+#                     be described as verified.
+#
+#   Lines starting with "#" are comments and are not entries.
+#
+# PLACEHOLDERS IN THE COMMENTED EXAMPLES
+#   The synthetic DWGs do not exist yet, so the examples below use
+#   <size_bytes> and <modified_utc> as placeholders for values that must be
+#   MEASURED once the files are created, and "-" for sha256 (not computed).
+#   A real (uncommented) entry must supply an integer size and a UTC "Z"
+#   timestamp; "-" is only valid in the sha256 field. No hash is invented here.
+#
+# VALIDATION / LOOKUP RULES (same as production)
+#   - A record referring to an unknown, disabled or mismatched reference set
+#     is REJECTED and reported.
+#   - side and material_class must match the referenced set.
+#   - Wrong field count -> record rejected + reported.
+#   - A concrete reference filename must match its manifest entry EXACTLY.
+#   - Folder mode: if a reference_set "file" uses wildcards (* or ?), matching
+#     DWGs are enumerated and a SEPARATE manifest entry is required for EVERY
+#     file used. A DWG absent from the manifest is NEVER read.
+#   - Files are never associated by filename similarity.
+#
+# FAILURE BEHAVIOUR (safe defaults)
+#   - With verify_before_read = on, an entry with sha256 = "-" ABORTS loading
+#     by default.
+#   - A hash mismatch ABORTS loading by default.
+#   - A missing, unreadable, locked, corrupt or inaccessible reference DWG is
+#     REPORTED and is never silently skipped or treated as valid.
+#
+# REFERENCE DWG READ-ONLY POLICY
+#   Reference DWGs are read-only inputs. The application must never modify,
+#   save, overwrite, or SaveAs any reference DWG.
+#   Hash verification does not replace this read-only application policy.
+#
+# WHEN TO POPULATE REAL ENTRIES
+#   Actual (uncommented) manifest entries must be added ONLY AFTER the real
+#   synthetic test DWGs have been created, and ONLY with metadata and SHA-256
+#   values that were actually measured from those generated files. Never
+#   hand-write, guess or copy a hash.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = synthetic
+status = test_only
+default_side = -
+default_source_set = -
+unknown_marker = -
+hash_algorithm = SHA-256
+description = Synthetic reference manifest for tests ONLY. Documents FUTURE synthetic reference DWGs that will be generated later; no DWG exists yet and no hash is real. Not production data.
+
+[files]
+
+# -----------------------------------------------------------------------------
+# COMMENTED EXAMPLE ENTRIES ONLY - ILLUSTRATIVE PLACEHOLDERS, NOT VERIFIED
+# FILES AND NOT REAL HASHES. <size_bytes>/<modified_utc> = not yet measured
+# (file not created yet); "-" in sha256 = digest not computed.
+# -----------------------------------------------------------------------------
+
+# Example 1: future synthetic EN reference DWG
+# source_set_id | side | material_class | file | size_bytes | modified_utc | sha256
+# syn_en_stainless | EN | stainless | Synthetic_EN_Test.dwg | <size_bytes> | <modified_utc> | -
+
+# Example 2: future synthetic ASTM reference DWG
+# source_set_id | side | material_class | file | size_bytes | modified_utc | sha256
+# syn_astm_stainless | ASTM | stainless | Synthetic_ASTM_Test.dwg | <size_bytes> | <modified_utc> | -
+
+# -----------------------------------------------------------------------------
+# ACTUAL ENTRIES GO HERE - currently none.
+# Add a real entry only after the synthetic DWG has been created and its
+# file size, timestamp and SHA-256 have been measured from that file.
+# -----------------------------------------------------------------------------
+
+# =============================================================================
+# END OF synthetic_reference_manifest.txt
+# =============================================================================
+END OF synthetic_reference_manifest.txt

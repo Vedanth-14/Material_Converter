@@ -1,0 +1,62 @@
+# =============================================================================
+# Material_Converter  -  Tests/Synthetic_Data/synthetic_manual_pairs.txt
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : synthetic   (FAKE TEST DATA - NOT FOR PRODUCTION USE)
+#
+# !!! WARNING !!!
+# ALL RECORDS IN THIS FILE ARE FAKE TEST DATA. The designations TEST-EN-* and
+# TEST-ASTM-* are invented strings. They are NOT engineering materials, NOT
+# real material equivalents, and must NEVER be used for engineering decisions
+# or copied into Database/manual_pairs.txt.
+#
+# This file tests the manual pairing fallback:
+#   - TEST-EN-002 has NO usable automatic cross-reference key in the synthetic
+#     reference data, so the user pairs it manually with TEST-ASTM-002.
+#   - Provenance of every pair in this file is MANUAL (user approved).
+#   - Automatically matched pairs are never stored here (they are labelled AUTO
+#     and derived from the reference DWGs on each run).
+#
+# Format matches Database/manual_pairs.txt (format_version = 1).
+# Record fields (exactly 10, pipe-separated):
+#   pair_id | en_designation | astm_designation | material_class | status |
+#   ref_en | ref_astm | created | modified | note
+#
+# LOAD-TIME VALIDATION (same rules as production):
+#   - pair_id must be unique; all 10 fields required (wrong count -> rejected).
+#   - ref_en must resolve to an enabled reference set with side = EN.
+#   - ref_astm must resolve to an enabled reference set with side = ASTM or
+#     ASME, as appropriate to the actual target dataset.
+#   - Both referenced sets must have the SAME material_class as the pair.
+#   - Unknown, disabled, wrong-side or wrong-class references -> the pair is
+#     rejected and reported.
+#   - A "-" reference is permitted ONLY when allow_free_text_override = on.
+#     When it is off, a record containing "-" is rejected.
+#   - Duplicate identical ACTIVE pairs with different pair IDs are flagged as
+#     duplicate configuration and are not counted as separate valid matches.
+#   - Conflicting ACTIVE pairs remain AMBIGUOUS; conflicts are never resolved
+#     by choosing the first record.
+#   - MP-S001 below uses syn_en_stainless (EN, stainless) and
+#     syn_astm_stainless (ASTM, stainless) - valid for this synthetic schema.
+#
+# POLICY STATEMENT
+#   A manual pair is user-approved local mapping data. It is not, by itself,
+#   a verified engineering equivalency. It must not be represented as an
+#   approved or verified engineering equivalency without authorization from
+#   the responsible data owner.
+#   (In this synthetic file every pair is FAKE TEST DATA.)
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = synthetic
+status = test_only
+origin = USER
+description = SYNTHETIC TEST PAIRS ONLY - fake TEST-* designations, not valid engineering data.
+
+[pairs]
+MP-S001 | TEST-EN-002 | TEST-ASTM-002 | stainless | active | syn_en_stainless | syn_astm_stainless | 2026-01-01 00:00:00 | 2026-01-01 00:00:00 | SYNTHETIC TEST PAIR - NOT A REAL MATERIAL EQUIVALENT
+
+# =============================================================================
+# END OF synthetic_manual_pairs.txt
+# =============================================================================

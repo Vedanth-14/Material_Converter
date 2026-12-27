@@ -1,0 +1,148 @@
+# =============================================================================
+# Material_Converter  -  Tests/Synthetic_Data/synthetic_reference_schema.txt
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : synthetic   (FAKE TEST DATA - NOT FOR PRODUCTION USE)
+# STATUS         : test_only
+# STATUS VALUES  : test_only | unconfigured | verified
+#                  test_only    = synthetic test schema (this file)
+#                  unconfigured = template only; conversion is blocked
+#                  verified     = user has checked the extracted data
+#                  (the application never sets "verified" on its own)
+#
+# !!! WARNING !!!
+# All designations and table titles below are invented test strings
+# (TEST-EN-*, TEST-ASTM-*). They are NOT engineering materials and NOT
+# material equivalencies. This file is for testing the schema loader and the
+# automatic / ambiguous / unmatched matching behaviour only.
+#
+# Same format as Database/reference_schema.txt (format_version = 1).
+# Additional status value used by synthetic files: test_only
+# =============================================================================
+
+[meta]
+format_version = 1
+schema_id = SYNTHETIC_TEST_SCHEMA
+data_class = synthetic
+status = test_only
+description = SYNTHETIC TEST SCHEMA ONLY - fake TEST-* designations, not valid engineering data.
+
+# -----------------------------------------------------------------------------
+# Integrity policy (same safe defaults as production):
+#   - With verify_before_read = on, a manifest entry with sha256 = "-"
+#     (hash not computed) ABORTS loading by default.
+#   - A hash mismatch ABORTS loading by default.
+#   - A missing, unreadable, locked, corrupt or inaccessible reference DWG is
+#     reported and never silently skipped or treated as valid.
+#   - A concrete reference filename must match its manifest entry exactly.
+#     Wildcards enumerate matching DWGs and require a separate manifest entry
+#     for every file used. A DWG absent from the manifest is never read.
+#   - A manifest entry for an unknown, disabled or mismatched reference set is
+#     rejected. Files are never associated by filename similarity.
+#   - Reference DWGs are read-only inputs. The application must never modify,
+#     save, overwrite, or SaveAs any reference DWG.
+# -----------------------------------------------------------------------------
+[integrity]
+hash_algorithm = SHA-256
+manifest_file = synthetic_reference_manifest.txt
+verify_before_read = on
+on_mismatch = abort
+
+# -----------------------------------------------------------------------------
+# Manual pairing policy (same rules as production):
+#   - ref_en must resolve to an enabled reference set with side = EN.
+#   - ref_astm must resolve to an enabled reference set with side = ASTM or
+#     ASME, as appropriate to the actual target dataset.
+#   - Both referenced sets must have the same material_class as the pair.
+#   - Unknown, disabled, wrong-side or wrong-class references -> the pair is
+#     rejected and reported.
+#   - A "-" reference is permitted only when allow_free_text_override = on;
+#     otherwise the record is rejected.
+#   - Duplicate identical active pairs with different pair IDs are flagged as
+#     duplicate configuration and are not separate valid matches.
+#   - Conflicting active pairs remain AMBIGUOUS (never first-record wins).
+#   - MANUAL provenance is kept separate from AUTO matches; AUTO matches are
+#     never stored as manual pairs.
+#   - A manual pair is user-approved local mapping data. It is not, by itself,
+#     a verified engineering equivalency. It must not be represented as an
+#     approved or verified engineering equivalency without authorization from
+#     the responsible data owner.
+# -----------------------------------------------------------------------------
+[manual_pairing]
+enabled = on
+pair_file = synthetic_manual_pairs.txt
+allow_free_text_override = off
+conflict_policy = flag
+
+# -----------------------------------------------------------------------------
+# Reference sets: two SEPARATE DWG files, one EN and one ASTM.
+# Allowed side values: EN | ASTM | ASME. ASTM and ASME are SEPARATE sides and
+# are not interchangeable labels. Allowed material_class values:
+# carbon | stainless. This synthetic file defines only the two sets below
+# (both stainless); no carbon or ASME synthetic set is configured here.
+# -----------------------------------------------------------------------------
+[reference_set:syn_en_stainless]
+side = EN
+material_class = stainless
+file = Synthetic_EN_Test.dwg
+layout = *
+table_select = title_contains
+table_match = SYNTHETIC EN TEST TABLE
+header_row = 1
+data_start_row = 2
+data_end_row = auto
+enabled = on
+
+[reference_set:syn_astm_stainless]
+side = ASTM
+material_class = stainless
+file = Synthetic_ASTM_Test.dwg
+layout = *
+table_select = title_contains
+table_match = SYNTHETIC ASTM TEST TABLE
+header_row = 1
+data_start_row = 2
+data_end_row = auto
+enabled = on
+
+# -----------------------------------------------------------------------------
+# Column mapping (1-based indexes, column_mode = index)
+# -----------------------------------------------------------------------------
+[columns:syn_en_stainless]
+column_mode = index
+designation = 1
+description = 2
+cross_ref = 3
+
+[columns:syn_astm_stainless]
+column_mode = index
+designation = 1
+description = 2
+cross_ref = 3
+
+# -----------------------------------------------------------------------------
+# Automatic join: explicit cross-reference column in the EN table.
+# Accepted only when it yields EXACTLY ONE counterpart on the ASTM side.
+#   TEST-EN-001 -> cross_ref = TEST-ASTM-001  -> unique   -> AUTO pair
+#   TEST-EN-002 -> cross_ref = "-"            -> empty    -> UNMATCHED
+#                                                 (manual pairing fallback)
+#   TEST-EN-003 -> cross_ref = TEST-ASTM-003  -> appears twice on ASTM side
+#                                                 -> AMBIGUOUS (not converted)
+#   TEST-EN-004 -> cross_ref = "-"            -> empty    -> UNMATCHED
+# -----------------------------------------------------------------------------
+[join:syn_en_to_astm]
+order = 1
+enabled = on
+strategy = explicit_cross_reference
+from_set = syn_en_stainless
+from_field = cross_ref
+to_set = syn_astm_stainless
+to_field = designation
+require_unique = on
+material_class_must_match = on
+allow_manual_fallback = on
+description = SYNTHETIC TEST JOIN - fake TEST-* designations only
+
+# =============================================================================
+# END OF synthetic_reference_schema.txt
+# =============================================================================

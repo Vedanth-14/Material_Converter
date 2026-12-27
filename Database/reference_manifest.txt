@@ -1,0 +1,103 @@
+# =============================================================================
+# Material_Converter  -  Database/reference_manifest.txt   (PRODUCTION)
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : production
+# HASH ALGORITHM : SHA-256
+# SHIPPED STATUS : empty (no reference DWGs yet)
+#
+# PURPOSE
+#   Integrity baseline for the confidential reference DWGs. Before reading a
+#   reference DWG the application compares the file's current SHA-256 digest
+#   with the digest recorded here. If the file changed or is not listed, the
+#   configured policy applies (production default: abort).
+#
+# HONESTY NOTE
+#   File size and modification time alone are NOT cryptographic proof.
+#   They are recorded for information and diagnostics only. Integrity is
+#   established by the SHA-256 digest. If SHA-256 is unavailable on a machine,
+#   the application reports that limitation and does not claim verification.
+#
+# WHO WRITES THIS FILE
+#   The application creates/updates entries only after the user explicitly
+#   approves the baseline (Stage 3+). Manual editing is discouraged because a
+#   wrong digest would block all conversions. Never edit by hand to "force"
+#   a changed file through: that defeats the purpose of the check.
+#
+# REFERENCE DWG READ-ONLY POLICY
+#   Reference DWGs are read-only inputs. The application must never modify,
+#   save, overwrite, or SaveAs any reference DWG.
+#   Hash verification does not replace this read-only application policy.
+#
+# SYNTHETIC BASELINES LIVE IN Tests/Synthetic_Data/ ONLY.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = production
+hash_algorithm = SHA-256
+description = SHA-256 integrity baseline for production reference DWGs. Empty until reference files are added on the office computer.
+
+# =============================================================================
+# FILE RECORDS  -  section [files]
+# =============================================================================
+# Pipe-separated record lines.
+#
+# RECORD FORMAT (exactly 7 fields, in this order):
+#
+#   1 source_set_id : reference_set id from reference_schema.txt.
+#                     Must resolve to EXACTLY ONE configured reference set.
+#   2 side          : EN | ASTM | ASME.
+#                     Must MATCH the side of that reference set. ASTM and
+#                     ASME are separate sides and are not interchangeable.
+#   3 material_class: carbon | stainless.
+#                     Must MATCH the material_class of that reference set.
+#   4 file          : concrete DWG file name relative to the selected
+#                     reference folder. No drive letter, no absolute path,
+#                     no wildcards.
+#   5 size_bytes    : file size in bytes, a non-negative integer
+#                     (information only, not proof).
+#   6 modified_utc  : last modified time in UTC, ISO 8601 with trailing "Z":
+#                     YYYY-MM-DDTHH:MM:SSZ  (information only, not proof).
+#   7 sha256        : 64 lowercase hexadecimal characters, or "-" when the
+#                     digest has not been computed yet.
+#                     "-" means NOT COMPUTED / NOT VERIFIED - it must never
+#                     be described as verified.
+#
+# VALIDATION RULES
+#   - source_set_id must resolve to exactly one configured reference set.
+#   - side and material_class must match that reference set.
+#   - file must be a concrete filename relative to the reference folder.
+#   - size_bytes must be a non-negative integer.
+#   - modified_utc must be an explicit UTC timestamp ending in "Z".
+#   - sha256 must be 64 lowercase hex characters or "-".
+#   - A record referring to an unknown, disabled or mismatched reference set
+#     is REJECTED and reported.
+#   - Wrong field count -> record rejected + reported.
+#
+# LOOKUP RULES
+#   - A concrete reference filename must match its manifest entry EXACTLY.
+#   - Folder mode: if a reference_set "file" uses wildcards (* or ?), the
+#     matching DWGs are enumerated and a SEPARATE manifest entry is required
+#     for EVERY file that is used.
+#   - A DWG that matches the pattern but is absent from the manifest is NEVER
+#     read.
+#   - Files are never associated by filename similarity.
+#
+# FAILURE BEHAVIOUR (safe defaults, see reference_schema.txt [integrity])
+#   - verify_before_read = on: an entry with sha256 = "-" ABORTS loading by
+#     default.
+#   - A hash mismatch ABORTS loading by default (on_mismatch = abort).
+#   - A missing, unreadable, locked, corrupt or inaccessible reference DWG is
+#     REPORTED and is never silently skipped or treated as valid.
+#
+# EXAMPLE RECORD (SYNTHETIC, FORMAT ILLUSTRATION ONLY - the values are
+# illustrative placeholders, not measurements of any real file):
+#   example_set | EN | stainless | TEST_Reference.dwg | 123456 | 2026-01-01T00:00:00Z | -
+# =============================================================================
+
+[files]
+
+# =============================================================================
+# END OF reference_manifest.txt  -  no records
+# =============================================================================

@@ -1,0 +1,109 @@
+# =============================================================================
+# Material_Converter  -  Tests/Synthetic_Data/synthetic_reference_records.txt
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : synthetic
+#
+# #############################################################################
+# ##  WARNING - MOCK EXTRACTED RECORDS ONLY                              ##
+# ##  These are FAKE, MOCK extracted reference records generated for       ##
+# ##  synthetic testing ONLY. They are NOT production data, NOT real       ##
+# ##  engineering materials, and NOT real material equivalencies.          ##
+# ##  Every designation, description and cross-reference is invented.      ##
+# ##  Never copy this file into production use.                            ##
+# #############################################################################
+#
+# PURPOSE
+#   Stands in for the records a real reference-database extraction would
+#   produce, so that matching behaviour (automatic match, manual pairing,
+#   ambiguous match, unmatched) can be tested without any real data or DWG.
+#
+# RECORD FORMAT
+#   One record per line, inside [records], with EXACTLY six pipe-separated
+#   fields:
+#
+#     side | material_class | designation | source_set | source | fields
+#
+#   side           : EN | ASTM
+#   material_class : stainless        (fake class name used by the test data)
+#   designation    : fictional TEST-* designation
+#   source_set     : syn_en_stainless | syn_astm_stainless
+#                    (must match the synthetic schema identifiers exactly)
+#   source         : SYNTHETIC      (every record)
+#   fields         : name=value pairs separated by " ; "
+#                    Fake fields included: description, cross_ref, component
+#                    cross_ref = "-" means "no cross-reference exists"
+#
+#   "|" separates record fields; ";" separates name=value pairs inside fields.
+#   Lines starting with "#" are comments and are not records.
+#
+# INTENDED TEST CASES (all fake - none are real material equivalencies)
+#   AUTOMATIC MATCH
+#     TEST-EN-001 (EN)  <-> TEST-ASTM-001 (ASTM)
+#       Linked by cross_ref TEST-ASTM-001; exactly one counterpart on each
+#       side, so the pair is expected to match automatically.
+#   MANUAL PAIRING
+#     TEST-EN-002 (EN)  <-> TEST-ASTM-002 (ASTM)
+#       TEST-EN-002 has cross_ref "-" (no cross-reference), so no automatic
+#       match is possible. The two records are paired manually by the existing
+#       synthetic manual-pair record MP-S001.
+#   AMBIGUOUS MATCH
+#     TEST-EN-003 (EN)  <-> TEST-ASTM-003 (ASTM)  [two duplicate records]
+#       TEST-EN-003 has cross_ref TEST-ASTM-003, but the ASTM side contains
+#       TWO records with designation TEST-ASTM-003. The duplicates are
+#       intentional: the match is ambiguous and must NOT be guessed.
+#   UNMATCHED (forward direction)
+#     TEST-EN-004 (EN)
+#       cross_ref "-" and no counterpart on the ASTM side -> unmatched.
+#   UNMATCHED (reverse direction)
+#     TEST-ASTM-009 (ASTM)
+#       No EN counterpart -> unmatched when matching is run from ASTM to EN.
+#
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = synthetic
+default_side = -
+sides = EN, ASTM
+source_sets = syn_en_stainless, syn_astm_stainless
+sources = SYNTHETIC
+cross_ref_none_marker = -
+description = Mock extracted reference records for synthetic testing ONLY. Not production data, not real engineering materials, and not real material equivalencies.
+
+[records]
+
+# --- EN side, source_set = syn_en_stainless ----------------------------------
+# EN / TEST-EN-001 : cross_ref TEST-ASTM-001  -> AUTOMATIC MATCH test
+EN | stainless | TEST-EN-001 | syn_en_stainless | SYNTHETIC | description=FAKE TEST ROW 1 ; cross_ref=TEST-ASTM-001 ; component=TEST-COMP-EN-001
+# EN / TEST-EN-002 : cross_ref "-"            -> MANUAL PAIRING test via MP-S001
+EN | stainless | TEST-EN-002 | syn_en_stainless | SYNTHETIC | description=FAKE TEST ROW 2 ; cross_ref=- ; component=TEST-COMP-EN-002
+# EN / TEST-EN-003 : cross_ref TEST-ASTM-003  -> AMBIGUOUS MATCH test (duplicate on ASTM side)
+EN | stainless | TEST-EN-003 | syn_en_stainless | SYNTHETIC | description=FAKE TEST ROW 3 ; cross_ref=TEST-ASTM-003 ; component=TEST-COMP-EN-003
+# EN / TEST-EN-004 : cross_ref "-"            -> UNMATCHED test (no ASTM counterpart)
+EN | stainless | TEST-EN-004 | syn_en_stainless | SYNTHETIC | description=FAKE TEST ROW 4 ; cross_ref=- ; component=TEST-COMP-EN-004
+
+# --- ASTM side, source_set = syn_astm_stainless ------------------------------
+# ASTM / TEST-ASTM-001 : single counterpart for TEST-EN-001
+ASTM | stainless | TEST-ASTM-001 | syn_astm_stainless | SYNTHETIC | description=FAKE TEST ROW 5 ; cross_ref=TEST-EN-001 ; component=TEST-COMP-ASTM-001
+# ASTM / TEST-ASTM-002 : manual counterpart for TEST-EN-002 (via MP-S001)
+ASTM | stainless | TEST-ASTM-002 | syn_astm_stainless | SYNTHETIC | description=FAKE TEST ROW 6 ; cross_ref=- ; component=TEST-COMP-ASTM-002
+# ASTM / TEST-ASTM-003 : FIRST duplicate counterpart for TEST-EN-003
+ASTM | stainless | TEST-ASTM-003 | syn_astm_stainless | SYNTHETIC | description=FAKE TEST ROW 7 ; cross_ref=TEST-EN-003 ; component=TEST-COMP-ASTM-003-A
+# ASTM / TEST-ASTM-003 : SECOND duplicate counterpart for TEST-EN-003
+#   INTENTIONAL DUPLICATE - do not de-duplicate; it creates the ambiguity.
+ASTM | stainless | TEST-ASTM-003 | syn_astm_stainless | SYNTHETIC | description=FAKE TEST ROW 8 ; cross_ref=TEST-EN-003 ; component=TEST-COMP-ASTM-003-B
+# ASTM / TEST-ASTM-009 : no EN counterpart -> UNMATCHED reverse-direction test
+ASTM | stainless | TEST-ASTM-009 | syn_astm_stainless | SYNTHETIC | description=FAKE TEST ROW 9 ; cross_ref=- ; component=TEST-COMP-ASTM-009
+
+# =============================================================================
+# NOTES
+#   - 9 mock records total: 4 on the EN side, 5 on the ASTM side.
+#   - TEST-ASTM-003 appears twice on purpose (ambiguous-match test case).
+#   - TEST-EN-002 / TEST-ASTM-002 are paired only by manual-pair record
+#     MP-S001; they carry no cross-reference of their own.
+#   - All values are fictional. Nothing here states or implies a real
+#     material equivalence.
+# =============================================================================
+
+END OF synthetic_reference_records.txt

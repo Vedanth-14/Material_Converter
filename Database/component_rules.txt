@@ -1,0 +1,135 @@
+# =============================================================================
+# Material_Converter  -  Database/component_rules.txt   (PRODUCTION)
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : production
+# SHIPPED STATUS : no active rules  ->  every object is UNCLASSIFIED
+#
+# PURPOSE
+#   Configurable rules that classify a drawing object into one of the
+#   component categories, or leave it UNCLASSIFIED.
+#
+#   The application NEVER guesses a component category. If no rule matches,
+#   or if matching rules conflict, the result is UNCLASSIFIED and the reason
+#   is reported.
+#
+# CATEGORIES (fixed canonical names)
+#   PLATES, FLANGES, FASTENERS, PIPES_BARS, FITTINGS, UNCLASSIFIED
+#
+# UNCLASSIFIED OBJECTS
+#   - Excluded from conversion by default.
+#   - Included ONLY if the user ticks "Include Unclassified Objects" (default
+#     OFF) AND explicitly confirms the warning dialog.
+#   - Always identified in the preview and in the conversion report.
+#
+# NO material data belongs in this file. Only component identification rules.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = production
+default_category = UNCLASSIFIED
+conflict_policy = unclassified_on_conflict
+categories = PLATES, FLANGES, FASTENERS, PIPES_BARS, FITTINGS
+description = Production component identification rules. Empty by default: all objects resolve to UNCLASSIFIED until the user adds rules.
+
+# -----------------------------------------------------------------------------
+# [category_aliases]  -  optional keyword aliases used when the source is
+# table_description (description text keyword matching). One line per
+# category:  CATEGORY = alias1, alias2, alias3
+# Aliases are case-insensitive. Commented examples only.
+# -----------------------------------------------------------------------------
+# [category_aliases]
+# PLATES = PLATE, PLT
+# FLANGES = FLANGE, FLG
+# FASTENERS = FASTENER, BOLT, STUD, NUT
+# PIPES_BARS = PIPE, BAR, TUBE
+# FITTINGS = FITTING, ELBOW, TEE, REDUCER
+
+# =============================================================================
+# RULE DEFINITIONS  -  [rule:<id>]
+# =============================================================================
+# One section per rule. <id> = letters, digits, underscore. Unique.
+#
+# KEYS
+#   enabled       : on | off
+#   priority      : integer. LOWER number = HIGHER precedence.
+#                   Suggested bands:
+#                     100-199  source = table_description
+#                     200-299  source = layer
+#                     300-399  source = block_name
+#                     400-499  source = block_attribute
+#                   The first matching rule (lowest priority value) wins.
+#                   If two rules with the SAME priority match DIFFERENT
+#                   categories -> conflict -> UNCLASSIFIED (logged).
+#   source        : table_description | layer | block_name | block_attribute
+#                   (user-selected assignment is a dialog action, not a rule)
+#   category      : PLATES | FLANGES | FASTENERS | PIPES_BARS | FITTINGS
+#   match_type    : wildcard | contains | exact | prefix
+#                   wildcard uses * and ? ; all comparisons case-insensitive
+#   pattern       : the text pattern to test
+#   field         : only for source = table_description.
+#                   Name of the reference schema field to test.
+#                   Default: description. May be: component, description,
+#                   or any extra_<name> field declared in the schema.
+#   attribute_tag : REQUIRED for source = block_attribute.
+#                   Attribute tag to read from the block insert.
+#   description   : free text, for the user's reference
+#
+# HOW EACH SOURCE IS OBTAINED
+#   table_description : text of the schema-declared field in the reference
+#                       record that matched the designation.
+#   layer             : layer name of the object being converted.
+#   block_name        : name of the block definition owning the object
+#                       (for attributes: the insert's block name).
+#   block_attribute   : value of the named attribute on the owning insert.
+#
+# NOTE ON BLOCK ATTRIBUTES
+#   Individual block attributes are processed by default (runtime_settings.txt:
+#   process_individual_attributes = on). Static TEXT/MTEXT inside shared block
+#   definitions is NOT converted unless the user explicitly enables and
+#   approves that separate optional operation.
+#
+# SYNTHETIC EXAMPLES ONLY (FAKE NAMES) - commented out on purpose:
+#
+# [rule:r001]
+# enabled = off
+# priority = 110
+# source = table_description
+# field = description
+# match_type = contains
+# pattern = PLATE
+# category = PLATES
+# description = SYNTHETIC EXAMPLE ONLY
+#
+# [rule:r002]
+# enabled = off
+# priority = 210
+# source = layer
+# match_type = wildcard
+# pattern = TEST-*-FLANGE-*
+# category = FLANGES
+# description = SYNTHETIC EXAMPLE ONLY
+#
+# [rule:r003]
+# enabled = off
+# priority = 310
+# source = block_name
+# match_type = prefix
+# pattern = TEST-FASTENER-
+# category = FASTENERS
+# description = SYNTHETIC EXAMPLE ONLY
+#
+# [rule:r004]
+# enabled = off
+# priority = 410
+# source = block_attribute
+# attribute_tag = TESTTYPE
+# match_type = wildcard
+# pattern = PIPE*
+# category = PIPES_BARS
+# description = SYNTHETIC EXAMPLE ONLY
+
+# =============================================================================
+# END OF component_rules.txt  -  no active rules
+# =============================================================================

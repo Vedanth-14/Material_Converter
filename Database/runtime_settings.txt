@@ -1,0 +1,151 @@
+# =============================================================================
+# Material_Converter  -  Database/runtime_settings.txt   (RUNTIME / MACHINE)
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : runtime   (machine-local, NOT a production data file)
+#
+# PURPOSE
+#   Application behaviour defaults and per-machine preferences.
+#
+# PORTABILITY
+#   - This file is NOT required to be transferred between computers.
+#   - If it is missing, built-in defaults are used and the file is recreated.
+#   - All paths in [paths] are RELATIVE to the project root, except
+#     reference_folder, which may hold an absolute path that the USER selected
+#     at run time on this machine. Never put a machine path into the LISP code.
+#   - The project root itself is resolved relative to the loaded LISP file.
+#
+# LOADING RULES
+#   - Missing key      -> built-in default is used (no error).
+#   - Unknown key      -> ignored, warning logged.
+#   - Invalid value    -> built-in default is used, warning logged.
+#   - Locked key set to a non-default value -> value is REJECTED, forced to
+#     the safe default, and a warning is logged.
+#   - LOCKED KEYS (safety invariants, cannot be changed by configuration):
+#       matching/allow_ambiguous_autoconvert   = off
+#       matching/allow_unmatched_autoconvert   = off
+#       matching/require_unique_counterpart    = on
+#       block_definitions/require_explicit_approval = on
+#       integrity/hash_algorithm               = SHA-256
+#       safety/network_access                  = disabled
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = runtime
+description = Machine-local runtime settings. Not transferred. Recreated with defaults if missing.
+
+# -----------------------------------------------------------------------------
+# [paths]  -  relative to the project root unless stated otherwise
+# -----------------------------------------------------------------------------
+[paths]
+# reference_folder: blank = use Database/Reference_DWGs and/or ask the user.
+# The user may select any local folder at run time; the selected path is
+# remembered here on this machine only.
+reference_folder =
+schema_file = reference_schema.txt
+pair_file = manual_pairs.txt
+component_rules_file = component_rules.txt
+manifest_file = reference_manifest.txt
+reports_folder = Reports
+tests_folder = Tests
+
+# -----------------------------------------------------------------------------
+# [conversion]  -  defaults shown when the main dialog opens
+# -----------------------------------------------------------------------------
+[conversion]
+default_direction = EN_TO_ASTM          # EN_TO_ASTM | ASTM_TO_EN
+default_mode = REVIEW_INDIVIDUALLY      # CONVERT_ALL | REVIEW_INDIVIDUALLY
+default_scope = ENTIRE_DRAWING          # ENTIRE_DRAWING | SELECTED_OBJECTS
+default_material_category = ALL         # STAINLESS | CARBON | ALL
+default_component_category = ALL        # PLATES | FLANGES | FASTENERS | PIPES_BARS | FITTINGS | ALL
+include_unclassified = off              # DEFAULT OFF. Requires explicit confirmation to enable.
+confirm_include_unclassified = on       # LOCKED on: confirmation dialog always required.
+
+# -----------------------------------------------------------------------------
+# [normalization]  -  COMPARISON KEY ONLY
+# -----------------------------------------------------------------------------
+# These switches affect only the internal comparison key used for matching.
+# They never rewrite the text stored in the drawing, and they never create a
+# material equivalency. Structural text cleanup only.
+# -----------------------------------------------------------------------------
+[normalization]
+uppercase = on
+trim = on
+collapse_whitespace = on
+unify_separators = on
+fullwidth_to_ascii = on
+
+# -----------------------------------------------------------------------------
+# [matching]  -  conversion acceptance rules
+# -----------------------------------------------------------------------------
+[matching]
+boundary_aware = on
+longest_match_first = on
+require_unique_counterpart = on         # LOCKED on
+allow_ambiguous_autoconvert = off       # LOCKED off
+allow_unmatched_autoconvert = off       # LOCKED off
+
+# -----------------------------------------------------------------------------
+# [block_definitions]  -  static TEXT/MTEXT inside shared block definitions
+# -----------------------------------------------------------------------------
+# OFF by default. Converting block-definition text changes EVERY insert of
+# that block, so it is a separate optional operation that requires explicit
+# user approval each time it is enabled.
+# Individual block ATTRIBUTES are handled separately in [attributes].
+# -----------------------------------------------------------------------------
+[block_definitions]
+convert_block_definition_text = off
+require_explicit_approval = on          # LOCKED on
+
+# -----------------------------------------------------------------------------
+# [attributes]  -  individual block attributes
+# -----------------------------------------------------------------------------
+# Individual attributes are processed by default (per insert).
+# Constant attributes are part of the block definition and cannot be edited
+# per insert; they are skipped and reported.
+# -----------------------------------------------------------------------------
+[attributes]
+process_individual_attributes = on
+skip_constant_attributes = on
+
+# -----------------------------------------------------------------------------
+# [integrity]  -  reference DWG verification
+# -----------------------------------------------------------------------------
+# SHA-256 is used where the platform provides it. If it is unavailable the
+# application reports the limitation; file size and timestamps are recorded
+# as INFORMATION ONLY and are never presented as cryptographic proof.
+# -----------------------------------------------------------------------------
+[integrity]
+hash_algorithm = SHA-256                # LOCKED
+verify_before_read = on
+on_mismatch = abort                     # abort | warn
+manifest_file = reference_manifest.txt
+
+# -----------------------------------------------------------------------------
+# [reports]
+# -----------------------------------------------------------------------------
+[reports]
+write_txt = on
+write_csv = on
+write_preview_file = on
+recovery_journal = off                  # opt-in; written before apply; never auto-replayed
+
+# -----------------------------------------------------------------------------
+# [ui]
+# -----------------------------------------------------------------------------
+[ui]
+remember_last_options = on
+list_line_width = 132
+
+# -----------------------------------------------------------------------------
+# [safety]
+# -----------------------------------------------------------------------------
+[safety]
+undo_group = on
+session_backup = on
+network_access = disabled               # LOCKED: no internet access exists in the application
+
+# =============================================================================
+# END OF runtime_settings.txt
+# =============================================================================

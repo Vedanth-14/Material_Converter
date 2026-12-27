@@ -1,0 +1,119 @@
+# =============================================================================
+# Material_Converter  -  Database/manual_pairs.txt   (PRODUCTION)
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : production
+# SHIPPED STATUS : empty (no pairs yet)
+#
+# PURPOSE
+#   User-approved EN <-> ASTM/ASME material designation pairs, used ONLY when
+#   no reliable automatic reference key can establish the relationship.
+#
+#   The application NEVER creates, proposes or completes a pair on its own.
+#   A pair exists only because the user explicitly approved it.
+#   Provenance of every pair in this file is MANUAL (user approved).
+#   Automatically matched pairs are NOT stored here - they are derived from
+#   the reference DWGs on each run and are labelled AUTO.
+#
+#   These pairs are reused on every conversion, so the user does not have to
+#   repeat the pairing.
+#
+# POLICY STATEMENT
+#   A manual pair is user-approved local mapping data. It is not, by itself,
+#   a verified engineering equivalency. It must not be represented as an
+#   approved or verified engineering equivalency without authorization from
+#   the responsible data owner.
+#
+# EDITING
+#   Preferred method: the Manual Pairs dialog (Stage 7), which validates
+#   entries before saving. Manual editing is permitted but must respect the
+#   record format below. A '|' character is forbidden inside a field.
+#
+# SYNTHETIC PAIRS ARE NOT STORED HERE. See:
+#   Tests/Synthetic_Data/synthetic_manual_pairs.txt
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = production
+origin = USER
+description = User-approved EN <-> ASTM/ASME designation pairs (MANUAL provenance). Empty until the user approves pairs.
+
+# =============================================================================
+# PAIR RECORDS
+# =============================================================================
+# Section [pairs] contains pipe-separated record lines.
+#
+# RECORD FORMAT (exactly 10 fields, in this order):
+#
+#   1 pair_id        : unique id, e.g. MP-0001 (letters, digits, hyphen)
+#   2 en_designation : EN designation exactly as it appears in the reference
+#                      record (display text)
+#   3 astm_designation : ASTM/ASME designation exactly as it appears in the
+#                      reference record (display text).
+#                      LEGACY FIELD NAME: despite its name, this field may
+#                      hold an ASTM OR an ASME target designation, determined
+#                      by the side of the reference set named in ref_astm.
+#                      The field name is kept unchanged for compatibility.
+#   4 material_class : carbon | stainless
+#                      Both sides must belong to the same material class.
+#   5 status         : active | disabled
+#                      disabled = kept in the file but not used
+#   6 ref_en         : reference_set id the EN designation came from.
+#                      Must resolve to an ENABLED reference set with
+#                      side = EN and the same material_class as this pair.
+#                      "-" only when free-text override is explicitly
+#                      enabled (allow_free_text_override = on).
+#   7 ref_astm       : reference_set id the ASTM/ASME designation came from.
+#                      LEGACY FIELD NAME: despite its name, this field may
+#                      name an ASTM or an ASME reference set; the target side
+#                      is determined by that referenced set's side.
+#                      Must resolve to an ENABLED reference set with
+#                      side = ASTM or ASME (whichever the target dataset
+#                      actually uses) and the same material_class as this
+#                      pair.
+#                      "-" only when free-text override is explicitly
+#                      enabled (allow_free_text_override = on).
+#   8 created        : YYYY-MM-DD HH:MM:SS
+#   9 modified       : YYYY-MM-DD HH:MM:SS
+#  10 note           : free text (must not contain '|')
+#
+# VALIDATION RULES APPLIED ON LOAD (never silently corrected):
+#   - pair_id must be unique.
+#   - All 10 fields required; wrong field count -> record rejected + reported.
+#   - en_designation and astm_designation must be non-empty and different.
+#   - material_class must be carbon or stainless.
+#   - One EN designation with two ACTIVE pairs -> flagged AMBIGUOUS; those
+#     pairs are not used until the user resolves them.
+#   - One ASTM designation with two ACTIVE pairs -> same rule.
+#   - A manual pair that conflicts with an automatic pair is FLAGGED in the
+#     report; the software does not silently choose between them.
+#   - ref_en must resolve to an ENABLED reference set with side = EN.
+#   - ref_astm must resolve to an ENABLED reference set with side = ASTM or
+#     ASME, as appropriate to the actual target dataset.
+#   - Both referenced sets must have the SAME material_class as the pair.
+#   - Unknown, disabled, wrong-side or wrong-class references cause the pair
+#     to be REJECTED and reported.
+#   - A "-" reference is permitted ONLY when allow_free_text_override = on.
+#     When it is off, a record containing "-" is rejected.
+#   - Duplicate identical ACTIVE pairs with different pair IDs are flagged as
+#     duplicate configuration and are NOT counted as separate valid matches.
+#   - Conflicting ACTIVE pairs remain AMBIGUOUS; conflicts are never resolved
+#     by choosing the first record.
+#   - Comparison is done on a normalised comparison key (case/whitespace/
+#     separators only). Stored display text is never rewritten.
+#
+# EXAMPLE RECORD (FORMAT ILLUSTRATION ONLY - NOT A REAL PAIR AND NOT
+# PRODUCTION DATA). Angle-bracket tokens are generic placeholders; they do
+# not name any real designation or any existing reference_set id:
+#   MP-0001 | <en_designation> | <astm_or_asme_designation> | <material_class> | active | <ref_en_set_id> | <ref_astm_or_asme_set_id> | 2026-01-01 00:00:00 | 2026-01-01 00:00:00 | <note>
+#   where <material_class> = carbon or stainless, <ref_en_set_id> = an
+#   enabled EN reference set id, and <ref_astm_or_asme_set_id> = an enabled
+#   ASTM or ASME reference set id of the same material_class.
+# =============================================================================
+
+[pairs]
+
+# =============================================================================
+# END OF manual_pairs.txt  -  no records
+# =============================================================================

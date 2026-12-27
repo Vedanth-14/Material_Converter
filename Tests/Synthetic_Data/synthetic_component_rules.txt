@@ -1,0 +1,191 @@
+# =============================================================================
+# Material_Converter  -  Tests/Synthetic_Data/synthetic_component_rules.txt
+# -----------------------------------------------------------------------------
+# FORMAT VERSION : 1
+# DATA CLASS     : synthetic
+#
+# #############################################################################
+# ##  WARNING - FAKE TEST DATA                                          ##
+# ##  Every rule, pattern, identifier and example in this file is INVENTED  ##
+# ##  for automated testing ONLY. They are NOT engineering classifications, ##
+# ##  NOT company standards, and NOT real material/component designations.   ##
+# ##  Never copy this file into production use.                             ##
+# #############################################################################
+#
+# PURPOSE
+#   Synthetic counterpart of Database/component_rules.txt. Same structure and
+#   field names, but populated with clearly fake rules so that classification
+#   behaviour (matching, priority, conflict handling) can be tested.
+#
+#   The application NEVER guesses a component category. If no rule matches,
+#   or if matching rules conflict, the result is UNCLASSIFIED and the reason
+#   is reported.
+#
+# CATEGORIES (fixed canonical names)
+#   PLATES, FLANGES, FASTENERS, PIPES_BARS, FITTINGS, UNCLASSIFIED
+#
+# UNCLASSIFIED OBJECTS
+#   - Excluded from conversion by default.
+#   - Included ONLY if the user ticks "Include Unclassified Objects" (default
+#     OFF) AND explicitly confirms the warning dialog.
+#   - Always identified in the preview and in the conversion report.
+#
+# NO material data belongs in this file. Only component identification rules.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = synthetic
+default_category = UNCLASSIFIED
+conflict_policy = unclassified_on_conflict
+categories = PLATES, FLANGES, FASTENERS, PIPES_BARS, FITTINGS
+description = SYNTHETIC TEST RULES ONLY - fake component identification rules for testing. Not engineering classifications.
+
+# -----------------------------------------------------------------------------
+# [category_aliases]  -  optional keyword aliases used when the source is
+# table_description (description text keyword matching). One line per
+# category:  CATEGORY = alias1, alias2, alias3
+# Aliases are case-insensitive. Commented examples only.
+# -----------------------------------------------------------------------------
+# [category_aliases]
+# PLATES = TESTPLATE, TESTPLT
+# FLANGES = TESTFLANGE, TESTFLG
+# FASTENERS = TESTFASTENER, TESTBOLT
+# PIPES_BARS = TESTPIPE, TESTBAR
+# FITTINGS = TESTFITTING, TESTELBOW
+
+# =============================================================================
+# RULE DEFINITIONS  -  [rule:<id>]
+# =============================================================================
+# One section per rule. <id> = letters, digits, underscore. Unique.
+#
+# KEYS
+#   enabled       : on | off
+#   priority      : integer. LOWER number = HIGHER precedence.
+#                   Suggested bands:
+#                     100-199  source = table_description
+#                     200-299  source = layer
+#                     300-399  source = block_name
+#                     400-499  source = block_attribute
+#                   The first matching rule (lowest priority value) wins.
+#                   If two rules with the SAME priority match DIFFERENT
+#                   categories -> conflict -> UNCLASSIFIED (logged).
+#   source        : table_description | layer | block_name | block_attribute
+#                   (user-selected assignment is a dialog action, not a rule)
+#   category      : PLATES | FLANGES | FASTENERS | PIPES_BARS | FITTINGS
+#   match_type    : wildcard | contains | exact | prefix
+#                   wildcard uses * and ? ; all comparisons case-insensitive
+#   pattern       : the text pattern to test
+#   field         : only for source = table_description.
+#                   Name of the reference schema field to test.
+#                   Default: description. May be: component, description,
+#                   or any extra_<name> field declared in the schema.
+#   attribute_tag : REQUIRED for source = block_attribute.
+#                   Attribute tag to read from the block insert.
+#   description   : free text, for the user's reference
+#
+# HOW EACH SOURCE IS OBTAINED
+#   table_description : text of the schema-declared field in the reference
+#                       record that matched the designation.
+#   layer             : layer name of the object being converted.
+#   block_name        : name of the block definition owning the object
+#                       (for attributes: the insert's block name).
+#   block_attribute   : value of the named attribute on the owning insert.
+#
+# PRIORITY AND CONFLICT HANDLING
+#   1. Only rules with enabled = on are evaluated.
+#   2. The matching rule with the LOWEST priority number wins.
+#   3. If two enabled rules with the SAME priority match DIFFERENT categories,
+#      that is a conflict: the object stays UNCLASSIFIED and the conflict is
+#      logged. It is never guessed.
+#   4. If no rule matches, the object stays UNCLASSIFIED (default_category).
+#   5. Higher-priority rules never silently override a conflicting tie.
+#
+# NOTE ON BLOCK ATTRIBUTES
+#   Individual block attributes are processed by default (runtime_settings.txt:
+#   process_individual_attributes = on). Static TEXT/MTEXT inside shared block
+#   definitions is NOT converted unless the user explicitly enables and
+#   approves that separate optional operation.
+#
+# =============================================================================
+# SYNTHETIC RULES (FAKE NAMES) - the four documented example sources.
+# These patterns are invented for testing only and describe no real part.
+# =============================================================================
+
+# --- Example 1: layer-based classification of a FAKE plate layer -------------
+[rule:syn_r001]
+enabled = on
+priority = 210
+source = layer
+match_type = wildcard
+pattern = TEST-*-PLATE*
+category = PLATES
+description = SYNTHETIC TEST RULE ONLY - fake plate layer -> PLATES. Not an engineering classification.
+
+# --- Example 2: block-name-based classification of a FAKE flange block -------
+[rule:syn_r002]
+enabled = on
+priority = 310
+source = block_name
+match_type = prefix
+pattern = TEST-FLANGE-
+category = FLANGES
+description = SYNTHETIC TEST RULE ONLY - fake flange block -> FLANGES. Not an engineering classification.
+
+# --- Example 3: attribute-based classification of a FAKE pipe/bar object -----
+[rule:syn_r003]
+enabled = on
+priority = 410
+source = block_attribute
+attribute_tag = TESTTYPE
+match_type = wildcard
+pattern = PIPE*
+category = PIPES_BARS
+description = SYNTHETIC TEST RULE ONLY - fake attribute TESTTYPE=PIPE* -> PIPES_BARS. Not an engineering classification.
+
+# --- Example 4: table-description-based classification of a FAKE plate entry -
+[rule:syn_r004]
+enabled = on
+priority = 110
+source = table_description
+field = description
+match_type = contains
+pattern = TEST-*-PLATE*
+category = PLATES
+description = SYNTHETIC TEST RULE ONLY - fake reference description -> PLATES. Not an engineering classification.
+
+# =============================================================================
+# SYNTHETIC CONFLICT EXAMPLE (FAKE) - demonstrates unclassified_on_conflict.
+# Two enabled rules at the SAME priority match the same fake object with
+# DIFFERENT categories, so the object must remain UNCLASSIFIED (never guessed).
+# =============================================================================
+[rule:syn_c001]
+enabled = on
+priority = 250
+source = layer
+match_type = wildcard
+pattern = TEST-CONFLICT-*
+category = FLANGES
+description = SYNTHETIC TEST RULE ONLY - fake conflict rule A (same priority, different category). Object must resolve to UNCLASSIFIED.
+
+[rule:syn_c002]
+enabled = on
+priority = 250
+source = layer
+match_type = wildcard
+pattern = TEST-CONFLICT-*
+category = FASTENERS
+description = SYNTHETIC TEST RULE ONLY - fake conflict rule B (same priority, different category). Object must resolve to UNCLASSIFIED.
+
+# =============================================================================
+# SYNTHETIC UNMATCHED-OBJECT FALLBACK (FAKE) - NOT A RULE.
+# Unmatched objects fall back to default_category = UNCLASSIFIED and are
+# reported as such. UNCLASSIFIED is a RESULT, never an assignable rule
+# category, so no rule is defined for it: an object that matches no enabled
+# rule simply stays UNCLASSIFIED. TEST-NOMATCH-* fake objects exercise this.
+# =============================================================================
+# (intentionally no [rule:...] section here)
+
+# =============================================================================
+# END OF synthetic_component_rules.txt
+# =============================================================================
