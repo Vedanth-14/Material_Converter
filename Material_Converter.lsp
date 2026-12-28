@@ -32,7 +32,7 @@
 ;;;   (M08/M09), classification (M10), drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
-;;;   M05 does not read binary files. Confidential production reference
+;;;   M05 reads only allowlisted synthetic binary fixtures. Production reference
 ;;;   processing and drawing conversion remain unauthorized and disabled.
 ;;;
 ;;; LOADING CONTRACT (Stage 3.2 correction)
@@ -1766,8 +1766,7 @@
 ;;; ---------------------------------------------------------------------------
 ;;; SECTION 3D - M05 in-memory SHA-256 and manifest verification
 ;;; ---------------------------------------------------------------------------
-;;; M05 deliberately accepts only supplied byte sequences and synthetic
-;;; observations. It does not open, enumerate or hash files.
+;;; Computational core for supplied bytes, including bounded synthetic fixtures.
 
 (defun MC:--sha-word (hi lo)
   (list (logand hi 65535) (logand lo 65535))
@@ -2353,6 +2352,120 @@
 ;;; SUBST drives appear as fixed drives; reparse tag/target cannot be read;
 ;;; resolution may occur before inspection; TOCTOU cannot be eliminated.
 
+;;; Batch 2. Only the closed fixture set below may reach LoadFromFile.
+;;; Size and Contract B checks cannot rule out replacement between check
+;;; and load, drive substitution, sync or aliases. No physical locality proof.
+(defun MC:--binary-fixtures ()
+  '(
+    ("empty.bin" 0 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    ("abc.bin" 3 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    ("binary.bin" 3 "5240672d7b51756b829ad0ef8d9468b7a078afa2f410484fd3892dab47becb72")
+    ("boundary56.bin" 56 "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562")
+    ("boundary64.bin" 64 "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108")
+    ("multiblock.bin" 200 "1901da1c9f699b48f6b2636e65cbf73abf99d0441ef67f5c540a42f7051dec6f")
+    ("oversized.bin" 4097 "b587fa297299ce9c602e58292b51379402bf7b1074f6b18679c2fb871c917ca8")
+  )
+)
+
+(defun MC:--binary-ready-p (sess / v)
+  (and sess (equal (cdr (assoc 'session_mode sess)) "SYNTHETIC_TEST")
+       (equal (cdr (assoc 'init_outcome sess)) "ok")
+       (equal (cdr (assoc 'status sess)) "ok")
+       (MC:--required-config-ok-p sess)
+       (setq v (cdr (assoc 'validation sess)))
+       (equal (cdr (assoc 'status v)) "ok")
+       (eq (cdr (assoc 'semantic_ready v)) T))
+)
+
+(defun MC:--binary-result (status size digest msg)
+  (list (cons 'status status) (cons 'size_bytes size) (cons 'digest digest)
+        (cons 'errors (if msg (list msg) nil))
+        (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil) (cons 'conversion_ready nil))
+)
+
+;;; Resolve from the active session even for internal calls. Never accept a path.
+(defun MC:--binary-path (name / sess root)
+  (setq sess MC:*session*)
+  (if (and (MC:--str-p name) (assoc name (MC:--binary-fixtures))
+           (MC:--binary-ready-p sess)
+           (setq root (MC:--path-norm (cdr (assoc 'synthetic_data (cdr (assoc 'paths sess))))))
+           (equal root (MC:--path-norm (MC:--path-join (cdr (assoc 'root sess)) "Tests\\Synthetic_Data"))))
+    (strcat root "\\integrity_fixtures\\" name))
+)
+
+(defun MC:--binary-read (stream name / path size loaded data bytes hash)
+  (vlax-put-property stream 'Type 1)
+  (vlax-invoke-method stream 'Open)
+  (setq path (MC:--binary-path name))
+  (cond
+    ((not (and path (setq size (MC:--workspace-authorized-p MC:*session* path 'binary-size))))
+     (MC:--binary-result "blocked" nil nil "Fixture missing, metadata unavailable or Contract B denied access"))
+    ((> size 4096)
+     (MC:--binary-result "oversized" size nil "Fixture exceeds 4096 bytes before load"))
+    (T
+     (setq size (fix size))
+     (vlax-invoke-method stream 'LoadFromFile path)
+     (setq loaded (vlax-get-property stream 'Size))
+     (cond
+       ((or (not (numberp loaded)) (/= loaded size))
+        (MC:--binary-result "error" size nil "Stream size changed during load"))
+       (T
+        (if (> size 0)
+          (progn
+            (setq data (vlax-invoke-method stream 'Read size))
+            (if (eq (type data) 'VARIANT) (setq data (vlax-variant-value data)))
+            (if (and (eq (type data) 'SAFEARRAY)
+                     ;; COM VT_UI1 (17) is an unsigned byte.
+                     (= (vlax-safearray-type data) 17)
+                     (= (vlax-safearray-get-dim data) 1))
+              (setq bytes (vlax-safearray->list data)))))
+        (if (and (MC:--sha-bytes-ok-p bytes) (= (length bytes) size))
+          (progn
+            (setq hash (MC:sha256-bytes bytes))
+            (MC:--binary-result (cdr (assoc 'status hash)) size
+                               (cdr (assoc 'digest hash)) (cdr (assoc 'error hash))))
+          (MC:--binary-result "error" size nil "Invalid byte array or read count"))))))
+)
+
+(defun MC:--binary-run (name / path stream result closed released)
+  (setq path (MC:--binary-path name))
+  (if (not (and path (MC:--workspace-authorized-p MC:*session* path 'binary-size)))
+    (MC:--binary-result "blocked" nil nil "Invalid session, filename, missing fixture or Contract B denial")
+    (progn
+      (setq stream (vlax-create-object "ADODB.Stream"))
+      (setq result (vl-catch-all-apply 'MC:--binary-read (list stream name)))
+      (setq closed (vl-catch-all-apply 'vlax-invoke-method (list stream 'Close)))
+      (setq released (vl-catch-all-apply 'vlax-release-object (list stream)))
+      (if (or (vl-catch-all-error-p closed) (vl-catch-all-error-p released))
+        (MC:--binary-result "error" nil nil "ADODB.Stream close or release failed")
+        result)))
+)
+
+(defun MC:sha256-synthetic-file (name / result)
+  (setq result (vl-catch-all-apply 'MC:--binary-run (list name)))
+  (if (vl-catch-all-error-p result)
+    (MC:--binary-result "error" nil nil (strcat "Fixture hashing failed: " (vl-catch-all-error-message result)))
+    result)
+)
+
+(defun MC:binary-self-test ( / item result pass cases failures)
+  (foreach item (MC:--binary-fixtures)
+    (setq result (MC:sha256-synthetic-file (car item)))
+    (setq pass
+      (and (equal (cdr (assoc 'size_bytes result)) (cadr item))
+           (if (> (cadr item) 4096)
+             (and (equal (cdr (assoc 'status result)) "oversized") (null (cdr (assoc 'digest result))))
+             (and (equal (cdr (assoc 'status result)) "ok")
+                  (equal (cdr (assoc 'digest result)) (caddr item))))))
+    (if (not pass) (setq failures (cons (car item) failures)))
+    (setq cases (cons (list (cons 'file (car item)) (cons 'pass pass)
+                            (cons 'result result)) cases)))
+  (cons (cons 'tests (reverse cases))
+        (MC:--assoc-set (MC:--binary-result (if failures "error" "ok") nil nil nil)
+                        'errors (reverse failures)))
+)
+
 (defun MC:--workspace-vla-p (obj)
   (and obj (not (vl-catch-all-error-p obj)) (eq (type obj) 'VLA-OBJECT))
 )
@@ -2500,6 +2613,13 @@
        (equal norm (strcat root "\\synthetic_reference_dwgs")))
       ((eq purpose 'validation-dir)
        (equal norm fixroot))
+      ((eq purpose 'binary-size)
+       (setq fixroot (strcat root "\\integrity_fixtures\\"))
+       (and (equal sess MC:*session*) (MC:--binary-ready-p sess)
+            (equal path norm) (> (strlen norm) (strlen fixroot))
+            (equal (substr norm 1 (strlen fixroot)) fixroot)
+            (assoc (substr norm (1+ (strlen fixroot))) (MC:--binary-fixtures))
+            T))
       ((eq purpose 'config)
        (progn
          (setq name (vl-string-subst "" (strcat fixroot "\\") norm))
@@ -2516,7 +2636,8 @@
     nil)
 )
 
-;;; Full Contract B check for one path and purpose. Fails closed.
+;;; Binary-size returns the checked file size (zero is truthy), or nil.
+;;; All existing purposes retain their boolean contract.
 (defun MC:--workspace-path-check (sess path purpose / norm tail fso obj attr ok objs lc)
   (setq ok nil)
   (setq norm (MC:--workspace-lexical-check path))
@@ -2533,7 +2654,7 @@
               (setq fso (vl-catch-all-apply 'vlax-create-object (list "Scripting.FileSystemObject")))
               (if (MC:--workspace-vla-p fso)
                 (progn
-                  (if (eq purpose 'config)
+                  (if (member purpose '(config binary-size))
                     (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFile norm)))
                     (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFolder norm))))
                   (if (MC:--workspace-vla-p obj)
@@ -2544,10 +2665,16 @@
                                (eq (type attr) 'INT)
                                (>= attr 0)
                                (= 0 (logand attr 1024)))
-                        (setq ok T))))
+                        (if (eq purpose 'binary-size)
+                          (progn
+                            (setq attr (vl-catch-all-apply 'vlax-get-property (list obj 'Size)))
+                            (if (and (numberp attr) (>= attr 0)
+                                     (or (> attr 4096) (= attr (fix attr))))
+                              (setq ok attr)))
+                          (setq ok T)))))
                   (MC:--workspace-release objs)
                   (MC:--workspace-release (list fso))))))))))
-  (if ok T nil)
+  ok
 )
 
 ;;; Fresh blocked SYNTHETIC_TEST session (no configuration, no authorization).
@@ -3377,7 +3504,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M05 in-memory integrity development")
+                            " - Stage 3.4 M05 synthetic binary integrity")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -3493,5 +3620,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.3 (M03/M04 semantic validation development) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M05 synthetic binary hashing) loaded. Command: MC")
 (princ)
