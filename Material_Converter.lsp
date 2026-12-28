@@ -2396,7 +2396,7 @@
 
 (defun MC:--binary-read (stream name / path size loaded data bytes hash)
   (vlax-put-property stream 'Type 1)
-  (vlax-invoke-method stream 'Open)
+  (vlax-invoke stream 'Open)
   (setq path (MC:--binary-path name))
   (cond
     ((not (and path (setq size (MC:--workspace-authorized-p MC:*session* path 'binary-size))))
@@ -2430,18 +2430,32 @@
           (MC:--binary-result "error" size nil "Invalid byte array or read count"))))))
 )
 
-(defun MC:--binary-run (name / path stream result closed released)
+(defun MC:--binary-run (name / path stream result state closed released cleanup-error)
   (setq path (MC:--binary-path name))
   (if (not (and path (MC:--workspace-authorized-p MC:*session* path 'binary-size)))
     (MC:--binary-result "blocked" nil nil "Invalid session, filename, missing fixture or Contract B denial")
     (progn
       (setq stream (vlax-create-object "ADODB.Stream"))
       (setq result (vl-catch-all-apply 'MC:--binary-read (list stream name)))
-      (setq closed (vl-catch-all-apply 'vlax-invoke-method (list stream 'Close)))
+      (setq state (vl-catch-all-apply 'vlax-get-property (list stream 'State)))
+      (if (eq (type state) 'VARIANT)
+        (setq state (vl-catch-all-apply 'vlax-variant-value (list state))))
+      ;; Only close when the adStateOpen bit is set. Always attempt release.
+      (if (and (eq (type state) 'INT) (= 1 (logand state 1)))
+        (setq closed (vl-catch-all-apply 'vlax-invoke-method (list stream 'Close))))
       (setq released (vl-catch-all-apply 'vlax-release-object (list stream)))
-      (if (or (vl-catch-all-error-p closed) (vl-catch-all-error-p released))
-        (MC:--binary-result "error" nil nil "ADODB.Stream close or release failed")
-        result)))
+      (setq cleanup-error
+        (cond
+          ((not (and (eq (type state) 'INT) (or (= state 0) (= 1 (logand state 1)))))
+           "ADODB.Stream state could not be confirmed")
+          ((vl-catch-all-error-p closed) "ADODB.Stream close failed")
+          ((vl-catch-all-error-p released) "ADODB.Stream release failed")))
+      ;; The public wrapper reports the original exception. Keep structured errors first.
+      (if (or (vl-catch-all-error-p result) (null cleanup-error))
+        result
+        (MC:--assoc-set
+          (MC:--binary-result "error" (cdr (assoc 'size_bytes result)) nil nil)
+          'errors (append (cdr (assoc 'errors result)) (list cleanup-error))))))
 )
 
 (defun MC:sha256-synthetic-file (name / result)
