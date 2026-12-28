@@ -2407,6 +2407,8 @@
      (setq size (fix size))
      (vlax-invoke-method stream 'LoadFromFile path)
      (setq loaded (vlax-get-property stream 'Size))
+     (if (eq (type loaded) 'VARIANT)
+       (setq loaded (vl-catch-all-apply 'vlax-variant-value (list loaded))))
      (cond
        ((or (not (numberp loaded)) (/= loaded size))
         (MC:--binary-result "error" size nil "Stream size changed during load"))
@@ -2668,6 +2670,8 @@
                         (if (eq purpose 'binary-size)
                           (progn
                             (setq attr (vl-catch-all-apply 'vlax-get-property (list obj 'Size)))
+                            (if (eq (type attr) 'VARIANT)
+                              (setq attr (vl-catch-all-apply 'vlax-variant-value (list attr))))
                             (if (and (numberp attr) (>= attr 0)
                                      (or (> attr 4096) (= attr (fix attr))))
                               (setq ok attr)))
