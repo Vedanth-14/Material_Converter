@@ -308,20 +308,31 @@
 ;;; expected-counts  : alist (section-name . field-count) for record sections
 ;;; Returns: ((path . p) (status . "ok"|"error") (errors . list)
 ;;;           (warnings . list) (sections . list))
-(defun MC:--parse-config-file (path expected-class record-sections expected-counts
+(defun MC:--parse-config-core (path expected-class record-sections expected-counts access-mode sess
                                / fp line lineno t1 secname cur-name cur-line cur-kv
-                                 cur-rec sections errs warns fields got exp kv seen dup)
+                                 cur-rec sections errs warns fields got exp kv seen dup open-res parse-err close-err e)
   (setq errs nil warns nil sections nil
         cur-name nil cur-line nil cur-kv nil cur-rec nil
         lineno 0 seen nil)
   (cond
-    ((not (MC:--file-exists-p path))
-     (setq errs (cons (strcat "file not found: " path) errs)))
-    ((not (setq fp (open path "r")))
+    ((not (if (eq access-mode 'synthetic)
+            (and sess (MC:--synthetic-config-access-p sess path))
+            (MC:--file-exists-p path)))
+     (setq errs (cons (if (eq access-mode 'synthetic)
+                        (strcat "file not found or not authorized for synthetic access: " path)
+                        (strcat "file not found: " path))
+                      errs)))
+    ((progn
+       (setq open-res (vl-catch-all-apply 'open (list path "r")))
+       (or (vl-catch-all-error-p open-res) (null open-res)))
      (setq errs (cons (strcat "cannot open file for reading: " path) errs)))
     (T
-     (while (setq line (read-line fp))
-       (setq lineno (1+ lineno))
+     (setq fp open-res)
+     (setq parse-err
+       (vl-catch-all-apply
+         '(lambda ()
+            (while (setq line (read-line fp))
+              (setq lineno (1+ lineno))
        (if (and (= lineno 1) (MC:--has-bom line))
          (setq errs (cons "UTF-8 BOM detected at start of file; BOM is not allowed" errs)))
        (setq line (vl-string-right-trim "\r" line))
@@ -361,8 +372,12 @@
                 (setq errs (cons (strcat "line " (itoa lineno) ": duplicate key '" (car kv) "' in section [" cur-name "] (first defined at line " (itoa (caddr dup)) ")") errs)))
               (setq cur-kv (cons (list (car kv) (cdr kv) lineno) cur-kv)))))
          (T
-          (setq errs (cons (strcat "line " (itoa lineno) ": unrecognised line") errs)))))
-     (close fp)
+          (setq errs (cons (strcat "line " (itoa lineno) ": unrecognised line") errs))))))))
+     (if (vl-catch-all-error-p parse-err)
+       (setq errs (cons (strcat "parse failure: " (vl-catch-all-error-message parse-err)) errs)))
+     (setq close-err (vl-catch-all-apply 'close (list fp)))
+     (if (vl-catch-all-error-p close-err)
+       (setq errs (cons (strcat "file close failure: " (vl-catch-all-error-message close-err)) errs)))
      (if cur-name
        (setq sections (cons (MC:--flush-section cur-name cur-line cur-kv cur-rec) sections)))
      (setq sections (reverse sections))
@@ -373,6 +388,18 @@
         (cons 'errors (reverse errs))
         (cons 'warnings (reverse warns))
         (cons 'sections sections))
+)
+
+;;; Production parser entry: retains E9 file authorization via MC:--file-exists-p.
+(defun MC:--parse-config-file (path expected-class record-sections expected-counts)
+  (MC:--parse-config-core path expected-class record-sections expected-counts 'production nil)
+)
+
+;;; Synthetic parser entry: requires explicit synthetic session authorization
+;;; at the filesystem-access boundary; never invokes E9 checks and never falls
+;;; back to production authorization.
+(defun MC:--parse-config-file-synthetic (path expected-class record-sections expected-counts sess)
+  (MC:--parse-config-core path expected-class record-sections expected-counts 'synthetic sess)
 )
 
 ;;; File specifications for raw configuration loading (M02 scope only).
@@ -1727,6 +1754,269 @@
 )
 
 ;;; ---------------------------------------------------------------------------
+;;; SECTION 3D - Contract B standard-user synthetic workspace validation
+;;; ---------------------------------------------------------------------------
+;;; Synthetic-test-only path policy using documented Visual LISP COM calls to
+;;; Scripting.FileSystemObject. No registry, shell, DLL, network or elevation.
+;;; SUCCESS IS NOT PROOF OF PHYSICAL LOCALITY. Known residual limitations:
+;;; SUBST drives appear as fixed drives; reparse tag/target cannot be read;
+;;; resolution may occur before inspection; TOCTOU cannot be eliminated.
+
+(defun MC:--workspace-vla-p (obj)
+  (and obj (not (vl-catch-all-error-p obj)) (eq (type obj) 'VLA-OBJECT))
+)
+
+(defun MC:--workspace-com-ok-p (obj)
+  (and obj (not (vl-catch-all-error-p obj)))
+)
+
+(defun MC:--workspace-release (objs / o)
+  (foreach o objs
+    (if (MC:--workspace-vla-p o)
+      (vl-catch-all-apply 'vlax-release-object (list o))))
+  T
+)
+
+;;; Lexical validation BEFORE any normalization. Rejects relative/drive-relative
+;;; paths, UNC/device paths, traversal/dot segments, ADS, wildcards, invalid
+;;; characters and reserved names. Returns the single validated canonical
+;;; representation (lowercase, normalized separators) or nil.
+(defun MC:--workspace-lexical-check (path / c tail)
+  (if (and (MC:--str-p path)
+           (>= (strlen path) 4)
+           (= (substr path 2 1) ":")
+           (or (= (substr path 3 1) "\\") (= (substr path 3 1) "/")))
+    (progn
+      (setq c (ascii (MC:--lower (substr path 1 1))))
+      (if (and (>= c 97) (<= c 122))
+        (progn
+          (setq tail (substr path 4))
+          (if (or (= (substr tail (strlen tail)) "\\")
+                  (= (substr tail (strlen tail)) "/"))
+            (setq tail (substr tail 1 (1- (strlen tail)))))
+          (if (and (> (strlen tail) 0) (MC:--relfile-ok-p tail nil))
+            (MC:--path-norm path)
+            nil))
+        nil))
+    nil)
+)
+
+;;; Lexical project root from the explicit loading contract only (no probes).
+(defun MC:--explicit-root-lexical ( / lp pr)
+  (setq lp *MC:load-path*)
+  (setq pr *MC:project-root*)
+  (cond
+    ((and (MC:--str-p lp) (/= (MC:--trim lp) ""))
+     (if (MC:--workspace-lexical-check lp)
+       (vl-filename-directory lp)
+       nil))
+    ((and (MC:--str-p pr) (/= (MC:--trim pr) ""))
+     (if (MC:--workspace-lexical-check pr)
+       (MC:--trim pr)
+       nil))
+    (T nil))
+)
+
+;;; FSO DriveType must be exactly 2 (Fixed). Any error rejects.
+(defun MC:--workspace-drive-check (path / fso drv dt res c lc)
+  (setq res nil)
+  (if (and (MC:--str-p path)
+           (>= (strlen path) 3)
+           (= (substr path 2 1) ":"))
+    (progn
+      (setq c (ascii (MC:--lower (substr path 1 1))))
+      (if (and (>= c 97) (<= c 122))
+        (progn
+          (setq lc (vl-catch-all-apply 'vl-load-com nil))
+          (if (not (vl-catch-all-error-p lc))
+            (progn
+              (setq fso (vl-catch-all-apply 'vlax-create-object (list "Scripting.FileSystemObject")))
+              (if (MC:--workspace-vla-p fso)
+                (progn
+                  (setq drv (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetDrive (substr path 1 2))))
+                  (if (MC:--workspace-vla-p drv)
+                    (progn
+                      (setq dt (vl-catch-all-apply 'vlax-get-property (list drv 'DriveType)))
+                      (if (and (MC:--workspace-com-ok-p dt) (eq (type dt) 'INT) (eq dt 2))
+                        (setq res T)))
+                    nil))
+                nil)
+              (MC:--workspace-release (list drv fso)))))))
+    nil)
+  res
+)
+
+;;; Top-down inspection of drive root and every ancestor directory;
+;;; Alias/reparse bit 1024 is rejected. Stops immediately on failure.
+(defun MC:--workspace-ancestor-check (path / fso segs cur s f attr ok objs norm prefixes lc)
+  (setq ok nil)
+  (setq norm (MC:--path-norm path))
+  (if norm
+    (progn
+      (setq lc (vl-catch-all-apply 'vl-load-com nil))
+      (if (not (vl-catch-all-error-p lc))
+        (progn
+          (setq fso (vl-catch-all-apply 'vlax-create-object (list "Scripting.FileSystemObject")))
+          (if (MC:--workspace-vla-p fso)
+            (progn
+              (setq ok T)
+              (setq segs (MC:--split (substr norm 4) "\\"))
+              (setq segs (reverse (cdr (reverse segs))))
+              (setq cur (strcat (substr norm 1 2) "\\"))
+              (setq prefixes (list cur))
+              (foreach s segs
+                (setq cur (strcat cur s "\\"))
+                (setq prefixes (cons cur prefixes)))
+              (setq prefixes (reverse prefixes))
+              (foreach cur prefixes
+                (if ok
+                  (progn
+                    (setq f (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFolder cur)))
+                    (if (not (MC:--workspace-vla-p f))
+                      (setq ok nil)
+                      (progn
+                        (setq objs (cons f objs))
+                        (setq attr (vl-catch-all-apply 'vlax-get-property (list f 'Attributes)))
+                        (if (or (not (MC:--workspace-com-ok-p attr))
+                                (not (eq (type attr) 'INT))
+                                (< attr 0))
+                          (setq ok nil)
+                          (if (/= 0 (logand attr 1024)) (setq ok nil))))))))))
+          (MC:--workspace-release objs)
+          (MC:--workspace-release (list fso))))))
+  (if ok T nil)
+)
+
+;;; Exact canonical validation-fixture filenames (only these five allowed).
+(defun MC:--synthetic-config-filename (name)
+  (if (member name '("runtime_settings.txt"
+                     "reference_schema.txt"
+                     "manual_pairs.txt"
+                     "component_rules.txt"
+                     "reference_manifest.txt"))
+    name
+    nil)
+)
+
+(defun MC:--workspace-purpose-check (sess path purpose / root norm name fixroot)
+  (setq root (MC:--path-norm (cdr (assoc 'synthetic_data (cdr (assoc 'paths sess))))))
+  (setq fixroot (if root (strcat root "\\validation_fixtures") nil))
+  (setq norm (MC:--path-norm path))
+  (if (and norm root)
+    (cond
+      ((eq purpose 'workspace-root) (equal norm root))
+      ((eq purpose 'reference-dir)
+       (equal norm (strcat root "\\synthetic_reference_dwgs")))
+      ((eq purpose 'validation-dir)
+       (equal norm fixroot))
+      ((eq purpose 'config)
+       (progn
+         (setq name (vl-string-subst "" (strcat fixroot "\\") norm))
+         (if (and (> (strlen norm) (+ (strlen fixroot) 1))
+                  (equal (substr norm 1 (+ (strlen fixroot) 1)) (strcat fixroot "\\"))
+                  (not (vl-string-search "\\" name 0))
+                  (member name '("runtime_settings.txt"
+                                 "reference_schema.txt"
+                                 "manual_pairs.txt"
+                                 "component_rules.txt"
+                                 "reference_manifest.txt")))
+           T nil)))
+      (T nil))
+    nil)
+)
+
+;;; Full Contract B check for one path and purpose. Fails closed.
+(defun MC:--workspace-path-check (sess path purpose / norm tail fso obj attr ok objs lc)
+  (setq ok nil)
+  (setq norm (MC:--workspace-lexical-check path))
+  (if (and norm (MC:--workspace-purpose-check sess path purpose))
+    (progn
+      (setq tail (substr norm 4))
+      (if (and (or (= tail "") (MC:--relfile-ok-p tail nil))
+               (MC:--workspace-drive-check norm)
+               (MC:--workspace-ancestor-check norm))
+        (progn
+          (setq lc (vl-catch-all-apply 'vl-load-com nil))
+          (if (not (vl-catch-all-error-p lc))
+            (progn
+              (setq fso (vl-catch-all-apply 'vlax-create-object (list "Scripting.FileSystemObject")))
+              (if (MC:--workspace-vla-p fso)
+                (progn
+                  (if (eq purpose 'config)
+                    (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFile norm)))
+                    (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFolder norm))))
+                  (if (MC:--workspace-vla-p obj)
+                    (progn
+                      (setq objs (cons obj objs))
+                      (setq attr (vl-catch-all-apply 'vlax-get-property (list obj 'Attributes)))
+                      (if (and (MC:--workspace-com-ok-p attr)
+                               (eq (type attr) 'INT)
+                               (>= attr 0)
+                               (= 0 (logand attr 1024)))
+                        (setq ok T))))
+                  (MC:--workspace-release objs)
+                  (MC:--workspace-release (list fso))))))))))
+  (if ok T nil)
+)
+
+;;; Fresh blocked SYNTHETIC_TEST session (no configuration, no authorization).
+(defun MC:--synthetic-blocked-session ( / s)
+  (setq s (MC:--new-session))
+  (setq s (MC:--assoc-set s 'status "error"))
+  (setq s (MC:--assoc-set s 'session_mode "SYNTHETIC_TEST"))
+  (setq s (MC:--assoc-set s 'init_outcome "blocked"))
+  (setq s (MC:--assoc-set s 'init_reason nil))
+  (setq s (MC:--assoc-set s 'config nil))
+  (setq s (MC:--assoc-set s 'path_policy
+    (list (cons 'mode "SYNTHETIC_TEST")
+          (cons 'policy "CONTRACT_B_STANDARD_USER")
+          (cons 'workspace_status "denied")
+          (cons 'reason "initialization not completed")
+          (cons 'physical_locality_verified nil)
+          (cons 'confidential_production_authorized nil))))
+  s
+)
+
+;;; Isolated synthetic configuration access gate. Candidate reads are allowed
+;;; only while init_outcome is "initializing" (restricted to the five exact
+;;; Validation_Fixtures files) or after successful init ("ok").
+(defun MC:--synthetic-config-access-p (sess path / pol)
+  (if (and sess
+           (equal (cdr (assoc 'session_mode sess)) "SYNTHETIC_TEST")
+           (setq pol (cdr (assoc 'path_policy sess)))
+           (equal (cdr (assoc 'policy pol)) "CONTRACT_B_STANDARD_USER")
+           (equal (cdr (assoc 'workspace_status pol)) "validated")
+           (member (cdr (assoc 'init_outcome sess)) '("initializing" "ok"))
+           (member (cdr (assoc 'status sess)) '("synthetic_workspace_ready" "ok"))
+           (MC:--workspace-purpose-check sess path 'config)
+           (MC:--workspace-path-check sess path 'config))
+    T nil)
+)
+
+;;; True only in explicitly selected SYNTHETIC_TEST mode with validated
+;;; Contract B policy, completed initialization and a valid purpose path.
+(defun MC:--workspace-authorized-p (sess path purpose / pol)
+  (if (and sess
+           (equal (cdr (assoc 'session_mode sess)) "SYNTHETIC_TEST")
+           (setq pol (cdr (assoc 'path_policy sess)))
+           (equal (cdr (assoc 'policy pol)) "CONTRACT_B_STANDARD_USER")
+           (equal (cdr (assoc 'workspace_status pol)) "validated")
+           (equal (cdr (assoc 'init_outcome sess)) "ok")
+           (member (cdr (assoc 'status sess)) '("synthetic_workspace_ready" "ok")))
+    (MC:--workspace-path-check sess path purpose)
+    nil)
+)
+
+(defun MC:--path-policy-default ()
+  (list (cons 'mode "PRODUCTION")
+        (cons 'policy "E9_HKLM_EXACT_PATH")
+        (cons 'workspace_status "not_applicable")
+        (cons 'reason nil)
+        (cons 'physical_locality_verified nil)
+        (cons 'confidential_production_authorized nil))
+)
+
+;;; ---------------------------------------------------------------------------
 ;;; SECTION 4 - M00 Minimal session controller and event buffer
 ;;; ---------------------------------------------------------------------------
 
@@ -1738,6 +2028,11 @@
     (cons 'paths nil)
     (cons 'reference_folder nil)
     (cons 'config nil)
+    (cons 'session_mode "PRODUCTION")
+    (cons 'init_outcome "not_applicable")
+    (cons 'init_reason nil)
+    (cons 'synthetic_provenance nil)
+    (cons 'path_policy (MC:--path-policy-default))
     (cons 'validation (MC:--validation-state "not_run"))
     (cons 'reference_data_ready nil)
     (cons 'events nil))
@@ -1752,14 +2047,28 @@
   T
 )
 
-(defun MC:--load-raw-config ( / paths cfg)
+(defun MC:--load-raw-config ( / paths cfg synth fname cpath)
   (setq paths (cdr (assoc 'paths MC:*session*)))
+  (setq synth (and MC:*session* (equal (cdr (assoc 'session_mode MC:*session*)) "SYNTHETIC_TEST")))
   (foreach spec (MC:--config-file-specs)
-    (setq cfg (MC:--parse-config-file
-                (MC:--path-join (cdr (assoc 'database paths)) (cadr spec))
-                (caddr spec)
-                (cadddr spec)
-                (car (cddddr spec))))
+    (if synth
+      (progn
+        (setq fname (MC:--synthetic-config-filename (cadr spec)))
+        (setq cpath (if fname
+                      (MC:--path-join (strcat (cdr (assoc 'synthetic_data paths)) "Validation_Fixtures") fname)
+                      nil))
+        (if (not cpath)
+          (setq cfg (list (cons 'path cpath)
+                          (cons 'status "error")
+                          (cons 'errors (list "Contract B: synthetic configuration filename not authorized"))
+                          (cons 'warnings nil)
+                          (cons 'sections nil)))
+          (setq cfg (MC:--parse-config-file-synthetic cpath (caddr spec) (cadddr spec) (car (cddddr spec)) MC:*session*))))
+      (setq cfg (MC:--parse-config-file
+                  (MC:--path-join (cdr (assoc 'database paths)) (cadr spec))
+                  (caddr spec)
+                  (cadddr spec)
+                  (car (cddddr spec)))))
     (setq MC:*session*
       (MC:--assoc-set MC:*session* 'config
         (cons (cons (car spec) cfg) (cdr (assoc 'config MC:*session*)))))
@@ -1772,6 +2081,19 @@
     (foreach e (cdr (assoc 'errors cfg))
       (MC:--log-event "error" "M02" (strcat (cadr spec) ": " e) (car spec))))
   MC:*session*
+)
+
+;;; Load the five canonical Validation_Fixtures configs into a candidate
+;;; synthetic session using the authorized synthetic parser route only.
+(defun MC:--load-synthetic-raw (sess / paths cfg cpath spec out)
+  (setq paths (cdr (assoc 'paths sess)))
+  (setq out sess)
+  (foreach spec (MC:--config-file-specs)
+    (setq cpath (MC:--path-join (strcat (cdr (assoc 'synthetic_data paths)) "Validation_Fixtures") (cadr spec)))
+    (setq cfg (MC:--parse-config-file-synthetic cpath (caddr spec) (cadddr spec) (car (cddddr spec)) out))
+    (setq out (MC:--assoc-set out 'config
+                (cons (cons (car spec) cfg) (cdr (assoc 'config out))))))
+  out
 )
 
 ;;; Join a list of strings with a separator.
@@ -1947,21 +2269,33 @@
 )
 
 (defun MC:--reference-override ( / ov)
-  (setq ov (getenv "MC_REFERENCE_OVERRIDE"))
-  (if (and ov (eq (type ov) 'STR) (/= (MC:--trim ov) "")) (MC:--trim ov) nil)
+  (if (and MC:*session* (equal (cdr (assoc 'session_mode MC:*session*)) "SYNTHETIC_TEST"))
+    nil
+    (progn
+      (setq ov (getenv "MC_REFERENCE_OVERRIDE"))
+      (if (and ov (eq (type ov) 'STR) (/= (MC:--trim ov) "")) (MC:--trim ov) nil)))
 )
 
 (defun MC:--validate-reference-folder (folder / f)
-  (if (MC:--approved-path-p folder)
-    (progn
-      (setq f (MC:--dir-with-sep (MC:--trim folder)))
-      (if (MC:--dir-exists-p f)
-        (cons f nil)
-        (cons nil (strcat "reference folder is not an existing folder: " folder))))
-    (cons nil "Reference folder is invalid or lacks local path approval."))
+  (if (and MC:*session* (equal (cdr (assoc 'session_mode MC:*session*)) "SYNTHETIC_TEST"))
+    (if (MC:--workspace-authorized-p MC:*session* folder 'reference-dir)
+      (cons (MC:--dir-with-sep (MC:--trim folder)) nil)
+      (cons nil "Reference folder is not an authorized Contract B synthetic workspace path."))
+    (if (MC:--approved-path-p folder)
+      (progn
+        (setq f (MC:--dir-with-sep (MC:--trim folder)))
+        (if (MC:--dir-exists-p f)
+          (cons f nil)
+          (cons nil (strcat "reference folder is not an existing folder: " folder))))
+      (cons nil "Reference folder is invalid or lacks local path approval.")))
 )
 
 (defun MC:--select-reference-folder (default / ov suggestion res input ovp rootn)
+  (if (and MC:*session* (equal (cdr (assoc 'session_mode MC:*session*)) "SYNTHETIC_TEST"))
+    (MC:--validate-reference-folder
+      (strcat (cdr (assoc 'synthetic_data (cdr (assoc 'paths MC:*session*))))
+              "Synthetic_Reference_DWGs\\"))
+    (progn
   (setq suggestion default)
   (setq ov (MC:--reference-override))
   (if ov
@@ -1996,6 +2330,8 @@
      (if (and (> (strlen input) 3) (= (substr input 2 3) ":\\\\"))
        (setq input (MC:--join-strings (MC:--split input "\\\\") "\\")))
      (MC:--validate-reference-folder input)))
+  )
+)
 )
 
 (defun MC:--bootstrap ( / rres root msg res folder fails)
@@ -2055,6 +2391,126 @@
   (if (and (MC:--required-config-ok-p MC:*session*)
            (equal (cdr (assoc 'status MC:*session*)) "ok"))
     T nil)
+)
+
+;;; Session mode: PRODUCTION (default) or SYNTHETIC_TEST. Never persists
+;;; across reset/reload and never authorizes confidential production access.
+(defun MC:session-mode ()
+  (if (null MC:*session*) (MC:--bootstrap))
+  (cdr (assoc 'session_mode MC:*session*))
+)
+
+(defun MC:session-path-policy ()
+  (if (null MC:*session*) (MC:--bootstrap))
+  (cdr (assoc 'path_policy MC:*session*))
+)
+
+;;; Explicit user selection of SYNTHETIC_TEST mode via independent standard-user
+;;; initialization (no MC:session / production bootstrap, no HKLM).
+;;; Returns T on success, nil on failure/cancellation. Failure diagnostics are
+;;; stored in the fresh blocked session's path_policy reason field.
+(defun MC:enter-synthetic-test-mode (workspace / root cand wnorm refdir fixdir msg val rawok spec e r1 r2)
+  (setq MC:*session* (MC:--synthetic-blocked-session))
+  (setq msg nil)
+  (setq root (MC:--explicit-root-lexical))
+  (setq cand (MC:--new-session))
+  (if (null root)
+    (setq msg "Project root not set by explicit loading contract (*MC:load-path* or *MC:project-root*)")
+    (progn
+      (setq wnorm (MC:--workspace-lexical-check workspace))
+      (if (null wnorm)
+        (setq msg "Workspace path is lexically invalid: absolute drive path required; traversal, wildcards, ADS, device/reserved names rejected")
+        (progn
+          (setq cand (MC:--assoc-set cand 'root (MC:--dir-with-sep root)))
+          (setq cand (MC:--assoc-set cand 'paths (MC:--build-paths (MC:--dir-with-sep root))))
+          (if (not (equal wnorm (MC:--path-norm (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))))))
+            (setq msg "Workspace must be the exact Tests\\Synthetic_Data folder of this project")
+            (if (not (MC:--workspace-path-check cand workspace 'workspace-root))
+              (setq msg "Workspace failed Contract B validation: fixed drive required; reparse/alias entries and COM failures reject")
+              (progn
+                (setq refdir (strcat (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))) "Synthetic_Reference_DWGs\\"))
+                (setq fixdir (strcat (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))) "Validation_Fixtures\\"))
+                (if (or (not (MC:--workspace-path-check cand refdir 'reference-dir))
+                        (not (MC:--workspace-path-check cand fixdir 'validation-dir)))
+                  (setq msg "Synthetic reference folder or Validation_Fixtures directory failed Contract B validation")
+                  (progn
+                    (setq cand (MC:--assoc-set cand 'session_mode "SYNTHETIC_TEST"))
+                    (setq cand (MC:--assoc-set cand 'path_policy
+                      (list (cons 'mode "SYNTHETIC_TEST")
+                            (cons 'policy "CONTRACT_B_STANDARD_USER")
+                            (cons 'workspace_status "validated")
+                            (cons 'reason nil)
+                            (cons 'physical_locality_verified nil)
+                            (cons 'confidential_production_authorized nil))))
+                    (setq cand (MC:--assoc-set cand 'reference_folder refdir))
+                    (setq cand (MC:--assoc-set cand 'status "synthetic_workspace_ready"))
+                    (setq cand (MC:--assoc-set cand 'init_outcome "initializing"))
+                    (setq r1 (vl-catch-all-apply 'MC:--load-synthetic-raw (list cand)))
+                    (if (vl-catch-all-error-p r1)
+                      (progn
+                        (setq msg (strcat "Initialization error during fixture loading: " (vl-catch-all-error-message r1)))
+                        (setq val nil)
+                        (setq rawok nil))
+                      (progn
+                        (setq cand r1)
+                        (setq r2 (vl-catch-all-apply 'MC:--validate-configs (list cand)))
+                        (if (vl-catch-all-error-p r2)
+                          (progn
+                            (setq msg (strcat "Initialization error during validation: " (vl-catch-all-error-message r2)))
+                            (setq val nil)
+                            (setq rawok nil))
+                          (progn
+                            (setq val r2)
+                            (setq rawok (MC:--required-config-ok-p cand))))))
+                    (setq cand (MC:--assoc-set cand 'validation val))
+                    (setq cand (MC:--assoc-set cand 'status (if rawok "ok" "error")))
+                    (setq cand (MC:--assoc-set cand 'synthetic_provenance
+                      (list (cons 'kind "VALIDATION_FIXTURES")
+                            (cons 'workspace wnorm)
+                            (cons 'fixtures (MC:--path-norm fixdir))
+                            (cons 'production_authorization nil)
+                            (cons 'raw_ok (if rawok T nil))
+                            (cons 'semantic_ready (cdr (assoc 'semantic_ready val))))))
+                    (if (and (null msg) (not (and rawok (equal (cdr (assoc 'status val)) "ok"))))
+                      (setq msg (if (not rawok)
+                                  "Synthetic validation fixtures failed M02 raw parsing"
+                                  "Synthetic validation fixtures failed semantic validation"))))))))))))
+  (if (null msg)
+    (progn
+      (setq cand (MC:--assoc-set cand 'init_outcome "ok"))
+      (setq cand (MC:--assoc-set cand 'init_reason nil))
+      (setq MC:*session* cand)
+      (foreach spec (MC:--config-file-specs)
+        (setq val (cdr (assoc (car spec) (cdr (assoc 'config cand)))))
+        (foreach e (cdr (assoc 'errors val))
+          (MC:--log-event "error" "M02" (strcat (cadr spec) ": " e) (car spec)))
+        (foreach e (cdr (assoc 'warnings val))
+          (MC:--log-event "warning" "M02" (strcat (cadr spec) ": " e) (car spec))))
+      T)
+    (progn
+      (setq cand (MC:--assoc-set cand 'status (if rawok "ok" "error")))
+      (setq cand (MC:--assoc-set cand 'init_outcome "failed"))
+      (setq cand (MC:--assoc-set cand 'init_reason msg))
+      (setq cand (MC:--assoc-set cand 'session_mode "SYNTHETIC_TEST"))
+      (setq cand (MC:--assoc-set cand 'path_policy
+        (list (cons 'mode "SYNTHETIC_TEST")
+              (cons 'policy "CONTRACT_B_STANDARD_USER")
+              (cons 'workspace_status
+                    (if (and (cdr (assoc 'path_policy cand))
+                             (equal (cdr (assoc 'workspace_status (cdr (assoc 'path_policy cand)))) "validated"))
+                      "validated"
+                      "failed"))
+              (cons 'reason msg)
+              (cons 'physical_locality_verified nil)
+              (cons 'confidential_production_authorized nil))))
+      (setq MC:*session* cand)
+      (foreach spec (MC:--config-file-specs)
+        (setq val (cdr (assoc (car spec) (cdr (assoc 'config cand)))))
+        (foreach e (cdr (assoc 'errors val))
+          (MC:--log-event "error" "M02" (strcat (cadr spec) ": " e) (car spec)))
+        (foreach e (cdr (assoc 'warnings val))
+          (MC:--log-event "warning" "M02" (strcat (cadr spec) ": " e) (car spec))))
+      nil))
 )
 
 ;;; M03 semantic validation results and report (stored separately from M02).
@@ -2240,6 +2696,26 @@
                               (cdr (assoc 'reference_folder sess))
                               "<not selected>"))
                     lines))
+  (setq lines (cons (strcat "Session mode : "
+                            (if (cdr (assoc 'session_mode sess))
+                              (cdr (assoc 'session_mode sess))
+                              "PRODUCTION"))
+                    lines))
+  (setq lines (cons (strcat "Path policy : "
+                            (if (cdr (assoc 'path_policy sess))
+                              (cdr (assoc 'policy (cdr (assoc 'path_policy sess))))
+                              "unknown"))
+                    lines))
+  (setq lines (cons (strcat "Workspace status : "
+                            (if (cdr (assoc 'path_policy sess))
+                              (cdr (assoc 'workspace_status (cdr (assoc 'path_policy sess))))
+                              "unknown"))
+                    lines))
+  (setq lines (cons (strcat "Synthetic provenance : "
+                            (if (cdr (assoc 'synthetic_provenance sess))
+                              (cdr (assoc 'kind (cdr (assoc 'synthetic_provenance sess))))
+                              "none"))
+                    lines))
   (setq lines (cons (strcat "Semantic validation : "
                             (if (cdr (assoc 'validation sess))
                               (cdr (assoc 'status (cdr (assoc 'validation sess))))
@@ -2250,6 +2726,44 @@
                                      (cdr (assoc 'semantic_ready (cdr (assoc 'validation sess)))))
                               "yes" "no"))
                     lines))
+  (setq lines (cons (strcat "Schema configured : "
+                            (if (and (cdr (assoc 'validation sess))
+                                     (cdr (assoc 'schema_configured (cdr (assoc 'validation sess)))))
+                              "yes" "no"))
+                    lines))
+  (setq lines (cons (strcat "Initialization outcome : "
+                            (if (cdr (assoc 'init_outcome sess))
+                              (cdr (assoc 'init_outcome sess))
+                              "not_applicable"))
+                    lines))
+  (setq lines (cons (strcat "Initialization reason : "
+                            (if (cdr (assoc 'init_reason sess))
+                              (cdr (assoc 'init_reason sess))
+                              "none"))
+                    lines))
+  (setq lines (cons (strcat "Raw configuration ready : "
+                            (if (and (MC:--required-config-ok-p sess)
+                                     (equal (cdr (assoc 'status sess)) "ok"))
+                              "yes" "no"))
+                    lines))
+  (setq lines (cons (strcat "Workspace authorized : "
+                            (if (and (equal (cdr (assoc 'session_mode sess)) "SYNTHETIC_TEST")
+                                     (cdr (assoc 'path_policy sess))
+                                     (equal (cdr (assoc 'workspace_status (cdr (assoc 'path_policy sess)))) "validated")
+                                     (equal (cdr (assoc 'init_outcome sess)) "ok"))
+                              "yes" "no"))
+                    lines))
+  (setq lines (cons (strcat "Physical locality verified : "
+                            (if (and (cdr (assoc 'path_policy sess))
+                                     (cdr (assoc 'physical_locality_verified (cdr (assoc 'path_policy sess)))))
+                              "yes" "no"))
+                    lines))
+  (setq lines (cons (strcat "Confidential production authorized : "
+                            (if (and (cdr (assoc 'path_policy sess))
+                                     (cdr (assoc 'confidential_production_authorized (cdr (assoc 'path_policy sess)))))
+                              "yes" "no"))
+                    lines))
+  (setq lines (cons "Operational authorization : none (reference processing and conversion blocked)" lines))
   (if paths
     (foreach p (list (cons "Database" 'database)
                      (cons "Reports" 'reports)

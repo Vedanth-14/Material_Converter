@@ -1,0 +1,19 @@
+# =============================================================================
+# Material_Converter  -  Validation_Fixtures/manual_pairs.txt
+# TEST-ONLY NONCONFIDENTIAL FIXTURE - NOT PRODUCTION DATA
+# data_class = production is used EXCLUSIVELY for format compatibility with the
+# strict M02/M03 validators. It grants no production authorization.
+# Empty pair list: no material mappings.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = production
+origin = USER
+description = TEST-ONLY empty manual pairs fixture. No material mappings.
+
+[pairs]
+
+# =============================================================================
+# END OF manual_pairs.txt (validation fixture) - no records
+# =============================================================================

@@ -1,0 +1,19 @@
+# =============================================================================
+# Material_Converter  -  Validation_Fixtures/reference_manifest.txt
+# TEST-ONLY NONCONFIDENTIAL FIXTURE - NOT PRODUCTION DATA
+# data_class = production is used EXCLUSIVELY for format compatibility with the
+# strict M02/M03 validators. It grants no production authorization.
+# Empty manifest: no reference records, no hashes, sizes or timestamps.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = production
+hash_algorithm = SHA-256
+description = TEST-ONLY empty reference manifest fixture. No reference records or hashes.
+
+[files]
+
+# =============================================================================
+# END OF reference_manifest.txt (validation fixture) - no records
+# =============================================================================

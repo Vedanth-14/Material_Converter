@@ -1,0 +1,30 @@
+# =============================================================================
+# Material_Converter  -  Validation_Fixtures/reference_schema.txt
+# TEST-ONLY NONCONFIDENTIAL FIXTURE - NOT PRODUCTION DATA
+# data_class = production is used EXCLUSIVELY for format compatibility with the
+# strict M02/M03 validators. It grants no production authorization.
+# Unconfigured template: no reference sets, no joins, no reference filenames.
+# =============================================================================
+
+[meta]
+format_version = 1
+schema_id = TEST_ONLY_VALIDATION_BASELINE
+data_class = production
+status = unconfigured
+description = TEST-ONLY unconfigured schema fixture. No reference sets, no joins, no material data.
+
+[integrity]
+hash_algorithm = SHA-256
+manifest_file = reference_manifest.txt
+verify_before_read = on
+on_mismatch = abort
+
+[manual_pairing]
+enabled = on
+pair_file = manual_pairs.txt
+allow_free_text_override = off
+conflict_policy = flag
+
+# =============================================================================
+# END OF reference_schema.txt (validation fixture) - no reference sets defined
+# =============================================================================

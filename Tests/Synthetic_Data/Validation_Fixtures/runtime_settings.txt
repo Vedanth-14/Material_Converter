@@ -1,0 +1,75 @@
+# =============================================================================
+# Material_Converter  -  Validation_Fixtures/runtime_settings.txt
+# TEST-ONLY NONCONFIDENTIAL FIXTURE - NOT PRODUCTION DATA
+# Format version 1, data class runtime, safe defaults only.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = runtime
+description = TEST-ONLY validation fixture runtime settings. Safe defaults, no machine paths.
+
+[paths]
+reference_folder =
+schema_file = reference_schema.txt
+pair_file = manual_pairs.txt
+component_rules_file = component_rules.txt
+manifest_file = reference_manifest.txt
+reports_folder = Reports
+tests_folder = Tests
+
+[conversion]
+default_direction = EN_TO_ASTM
+default_mode = REVIEW_INDIVIDUALLY
+default_scope = ENTIRE_DRAWING
+default_material_category = ALL
+default_component_category = ALL
+include_unclassified = off
+confirm_include_unclassified = on
+
+[normalization]
+uppercase = on
+trim = on
+collapse_whitespace = on
+unify_separators = on
+fullwidth_to_ascii = on
+
+[matching]
+boundary_aware = on
+longest_match_first = on
+require_unique_counterpart = on
+allow_ambiguous_autoconvert = off
+allow_unmatched_autoconvert = off
+
+[block_definitions]
+convert_block_definition_text = off
+require_explicit_approval = on
+
+[attributes]
+process_individual_attributes = on
+skip_constant_attributes = on
+
+[integrity]
+hash_algorithm = SHA-256
+verify_before_read = on
+on_mismatch = abort
+manifest_file = reference_manifest.txt
+
+[reports]
+write_txt = on
+write_csv = on
+write_preview_file = on
+recovery_journal = off
+
+[ui]
+remember_last_options = on
+list_line_width = 132
+
+[safety]
+undo_group = on
+session_backup = on
+network_access = disabled
+
+# =============================================================================
+# END OF runtime_settings.txt (validation fixture)
+# =============================================================================

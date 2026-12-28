@@ -1,0 +1,19 @@
+# =============================================================================
+# Material_Converter  -  Validation_Fixtures/component_rules.txt
+# TEST-ONLY NONCONFIDENTIAL FIXTURE - NOT PRODUCTION DATA
+# data_class = production is used EXCLUSIVELY for format compatibility with the
+# strict M02/M03 validators. It grants no production authorization.
+# Empty rule set: every object resolves to UNCLASSIFIED.
+# =============================================================================
+
+[meta]
+format_version = 1
+data_class = production
+default_category = UNCLASSIFIED
+conflict_policy = unclassified_on_conflict
+categories = PLATES, FLANGES, FASTENERS, PIPES_BARS, FITTINGS
+description = TEST-ONLY empty component rules fixture. No classification records.
+
+# =============================================================================
+# END OF component_rules.txt (validation fixture) - no rules
+# =============================================================================
