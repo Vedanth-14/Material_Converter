@@ -2,12 +2,13 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.3 - M00-M04 foundation and semantic validation.
+;;; STAGE 3.4 - M00-M05 foundation, semantic validation and in-memory integrity.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
 ;;;   M03 Semantic configuration validation
 ;;;   M04 Runtime settings validation and resolution
+;;;   M05 In-memory SHA-256 and reference-manifest verification foundation
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -27,12 +28,12 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   manifest/integrity (M05), ObjectDBX loading (M06/M07), matching
+;;;   binary reference-file access and ObjectDBX loading (M06/M07), matching
 ;;;   (M08/M09), classification (M10), drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
-;;;   Confidential production reference processing and drawing conversion are
-;;;   unauthorized and remain disabled.
+;;;   M05 does not read binary files. Confidential production reference
+;;;   processing and drawing conversion remain unauthorized and disabled.
 ;;;
 ;;; LOADING CONTRACT (Stage 3.2 correction)
 ;;;   AutoLISP cannot reliably report the path of the file being loaded, and
@@ -1763,7 +1764,588 @@
 )
 
 ;;; ---------------------------------------------------------------------------
-;;; SECTION 3D - Contract B standard-user synthetic workspace validation
+;;; SECTION 3D - M05 in-memory SHA-256 and manifest verification
+;;; ---------------------------------------------------------------------------
+;;; M05 deliberately accepts only supplied byte sequences and synthetic
+;;; observations. It does not open, enumerate or hash files.
+
+(defun MC:--sha-word (hi lo)
+  (list (logand hi 65535) (logand lo 65535))
+)
+
+(defun MC:--sha-add2 (a b / lo hi carry)
+  (setq lo (+ (cadr a) (cadr b)))
+  (setq carry (if (>= lo 65536) 1 0))
+  (setq lo (logand lo 65535))
+  (setq hi (+ (car a) (car b) carry))
+  (list (logand hi 65535) lo)
+)
+
+(defun MC:--sha-add4 (a b c d)
+  (MC:--sha-add2 (MC:--sha-add2 a b) (MC:--sha-add2 c d))
+)
+
+(defun MC:--sha-xor (a b)
+  (list (logand (boole 6 (car a) (car b)) 65535)
+        (logand (boole 6 (cadr a) (cadr b)) 65535))
+)
+
+(defun MC:--sha-and (a b)
+  (list (logand (car a) (car b)) (logand (cadr a) (cadr b)))
+)
+
+(defun MC:--sha-not (a)
+  (list (logand (~ (car a)) 65535)
+        (logand (~ (cadr a)) 65535))
+)
+
+(defun MC:--sha-shr (a n)
+  (cond
+    ((= n 0) a)
+    ((< n 16)
+     (list (logand (lsh (car a) (- n)) 65535)
+           (logand (logior (lsh (cadr a) (- n))
+                          (lsh (logand (car a) (1- (lsh 1 n))) (- 16 n))) 65535)))
+    ((= n 16) (list 0 (car a)))
+    (T (list 0 (logand (lsh (car a) (- (+ n -16))) 65535))))
+)
+
+(defun MC:--sha-shl (a n)
+  (cond
+    ((= n 0) a)
+    ((< n 16)
+     (list (logand (logior (lsh (car a) n)
+                          (lsh (cadr a) (- (+ 16 (- n))))) 65535)
+           (logand (lsh (cadr a) n) 65535)))
+    ((= n 16) (list (cadr a) 0))
+    (T (list (logand (lsh (cadr a) (- n 16)) 65535) 0)))
+)
+
+(defun MC:--sha-rotr (a n)
+  (MC:--sha-xor (MC:--sha-shr a n) (MC:--sha-shl a (- 32 n)))
+)
+
+(defun MC:--sha-ch (x y z)
+  (MC:--sha-xor (MC:--sha-and x y) (MC:--sha-and (MC:--sha-not x) z))
+)
+
+(defun MC:--sha-maj (x y z)
+  (MC:--sha-xor (MC:--sha-xor (MC:--sha-and x y) (MC:--sha-and x z))
+                (MC:--sha-and y z))
+)
+
+(defun MC:--sha-big0 (x)
+  (MC:--sha-xor (MC:--sha-xor (MC:--sha-rotr x 2) (MC:--sha-rotr x 13))
+                (MC:--sha-rotr x 22))
+)
+
+(defun MC:--sha-big1 (x)
+  (MC:--sha-xor (MC:--sha-xor (MC:--sha-rotr x 6) (MC:--sha-rotr x 11))
+                (MC:--sha-rotr x 25))
+)
+
+(defun MC:--sha-small0 (x)
+  (MC:--sha-xor (MC:--sha-xor (MC:--sha-rotr x 7) (MC:--sha-rotr x 18))
+                (MC:--sha-shr x 3))
+)
+
+(defun MC:--sha-small1 (x)
+  (MC:--sha-xor (MC:--sha-xor (MC:--sha-rotr x 17) (MC:--sha-rotr x 19))
+                (MC:--sha-shr x 10))
+)
+
+(defun MC:--sha-constants ()
+  (list
+    (list 17034 12184) (list 28983 17553) (list 46528 64463) (list 59829 56229)
+    (list 14678 49755) (list 23025 4593) (list 37439 33444) (list 43804 24277)
+    (list 55303 43672) (list 4739 23297) (list 9265 34238) (list 21772 32195)
+    (list 29374 23924) (list 32990 45566) (list 39900 1703) (list 49563 61812)
+    (list 58523 27073) (list 61374 18310) (list 4033 40390) (list 9228 41420)
+    (list 11753 11375) (list 19060 33962) (list 23728 43484) (list 30457 35034)
+    (list 38974 20818) (list 43057 50797) (list 45059 10184) (list 48985 32711)
+    (list 50912 3059) (list 54695 37191) (list 1738 25425) (list 5161 10599)
+    (list 10167 2693) (list 11803 8504) (list 19756 28156) (list 21304 3347)
+    (list 25866 29524) (list 30314 2747) (list 33218 51502) (list 37490 11397)
+    (list 41663 59553) (list 43034 26187) (list 49739 35696) (list 51052 20899)
+    (list 53650 59417) (list 54937 1572) (list 62478 13701) (list 4202 41072)
+    (list 6564 49430) (list 7735 27656) (list 10056 30540) (list 13488 48309)
+    (list 14620 3251) (list 20184 43594) (list 23452 51791) (list 26670 28659)
+    (list 29839 33518) (list 30885 25455) (list 33992 30740) (list 36039 520)
+    (list 37054 65530) (list 42064 27883) (list 48889 41975) (list 50801 30962))
+)
+
+(defun MC:--sha-initial ()
+  (list (list 27145 58983) (list 47975 44677) (list 15470 62322) (list 42319 62778)
+        (list 20750 21119) (list 39685 26764) (list 8067 55723) (list 23520 52505))
+)
+
+(defun MC:--sha-hex-digit (n)
+  (substr "0123456789abcdef" (1+ n) 1)
+)
+
+(defun MC:--sha-hex16 (n)
+  (strcat (MC:--sha-hex-digit (fix (/ n 4096)))
+          (MC:--sha-hex-digit (rem (fix (/ n 256)) 16))
+          (MC:--sha-hex-digit (rem (fix (/ n 16)) 16))
+          (MC:--sha-hex-digit (rem n 16)))
+)
+
+(defun MC:--sha-hex-word (w)
+  (strcat (MC:--sha-hex16 (car w)) (MC:--sha-hex16 (cadr w)))
+)
+
+(defun MC:--sha-bytes-ok-p (bytes / ok b)
+  (setq ok (MC:--proper-list-p bytes))
+  (if ok
+    (foreach b bytes
+      (if (or (not (eq (type b) 'INT)) (< b 0) (> b 255))
+        (setq ok nil))))
+  ok
+)
+
+(defun MC:--sha-length-bytes (n / high remn lowhi lowlo)
+  ;; Encode n*8 as a 64-bit big-endian length without forming an overflowing
+  ;; signed integer. The accepted AutoLISP list length is bounded explicitly.
+  (setq high (fix (/ n 536870912)))
+  (setq remn (rem n 536870912))
+  (setq lowhi (fix (/ remn 8192)))
+  (setq lowlo (* (rem remn 8192) 8))
+  (list 0 0 (fix (/ high 256)) (rem high 256)
+        (fix (/ lowhi 256)) (rem lowhi 256)
+        (fix (/ lowlo 256)) (rem lowlo 256))
+)
+
+(defun MC:--sha-word-from-bytes (bytes pos)
+  (list (+ (* 256 (nth pos bytes)) (nth (1+ pos) bytes))
+        (+ (* 256 (nth (+ pos 2) bytes)) (nth (+ pos 3) bytes)))
+)
+
+(defun MC:--sha-compute (bytes / n padded zeros i j k w h a b c d e f g hh t1 t2
+                                  ks nh)
+  (setq n (length bytes))
+  (if (> n 2147483647)
+    (list (cons 'status "error")
+          (cons 'error "byte sequence is too large for the AutoLISP length contract"))
+    (progn
+      (setq zeros (rem (- 119 (rem n 64)) 64))
+      (setq padded (append bytes (list 128)))
+      (repeat zeros (setq padded (append padded (list 0))))
+      (setq padded (append padded (MC:--sha-length-bytes n)))
+      (setq h (MC:--sha-initial))
+      (setq ks (MC:--sha-constants))
+      (setq i 0)
+      (while (< i (length padded))
+        (setq w nil j 0)
+        (while (< j 16)
+          (setq w (append w (list (MC:--sha-word-from-bytes padded (+ i (* j 4))))))
+          (setq j (1+ j)))
+        (setq j 16)
+        (while (< j 64)
+          (setq w (append w
+                    (list (MC:--sha-add4 (MC:--sha-small1 (nth (- j 2) w))
+                                         (nth (- j 7) w)
+                                         (MC:--sha-small0 (nth (- j 15) w))
+                                         (nth (- j 16) w)))))
+          (setq j (1+ j)))
+        (setq a (nth 0 h) b (nth 1 h) c (nth 2 h) d (nth 3 h)
+              e (nth 4 h) f (nth 5 h) g (nth 6 h) hh (nth 7 h))
+        (setq j 0)
+        (while (< j 64)
+          (setq t1 (MC:--sha-add4 hh (MC:--sha-big1 e) (MC:--sha-ch e f g)
+                                  (MC:--sha-add2 (nth j ks) (nth j w))))
+          (setq t2 (MC:--sha-add2 (MC:--sha-big0 a) (MC:--sha-maj a b c)))
+          (setq hh g g f f e e (MC:--sha-add2 d t1) d c c b b a a
+                (MC:--sha-add2 t1 t2))
+          (setq j (1+ j)))
+        (setq h (list (MC:--sha-add2 (nth 0 h) a)
+                      (MC:--sha-add2 (nth 1 h) b)
+                      (MC:--sha-add2 (nth 2 h) c)
+                      (MC:--sha-add2 (nth 3 h) d)
+                      (MC:--sha-add2 (nth 4 h) e)
+                      (MC:--sha-add2 (nth 5 h) f)
+                      (MC:--sha-add2 (nth 6 h) g)
+                      (MC:--sha-add2 (nth 7 h) hh)))
+        (setq i (+ i 64)))
+      (list (cons 'status "ok")
+            (cons 'digest (apply 'strcat (mapcar 'MC:--sha-hex-word h))))))
+)
+
+(defun MC:--sha256-bytes (bytes / r)
+  (if (not (MC:--sha-bytes-ok-p bytes))
+    (list (cons 'status "error")
+          (cons 'error "expected a proper list of integer byte values 0..255"))
+    (progn
+      (setq r (vl-catch-all-apply 'MC:--sha-compute (list bytes)))
+      (if (vl-catch-all-error-p r)
+        (list (cons 'status "error")
+              (cons 'error (vl-catch-all-error-message r)))
+        r)))
+)
+
+;;; Public in-memory computational entry point. It never bootstraps a session,
+;;; opens a file or grants any operational authorization.
+(defun MC:sha256-bytes (bytes)
+  (MC:--sha256-bytes bytes)
+)
+
+(defun MC:--sha-range (n / out i)
+  (setq out nil i 0)
+  (while (< i n) (setq out (cons (rem i 256) out) i (1+ i)))
+  (reverse out)
+)
+
+(defun MC:sha256-self-test ( / tests invalid results failures test-case bytes r actual expected)
+  (setq tests
+    (list
+      (list "empty" nil "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+      (list "abc" '(97 98 99) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+      (list "standard-56" '(97 98 99 100 98 99 100 101 99 100 101 102 100 101 102 103 101 102 103 104 102 103 104 105 103 104 105 106 104 105 106 107 105 106 107 108 106 107 108 109 107 108 109 110 108 109 110 111 109 110 111 112 110 111 112 113) "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+      (list "binary-00-80-ff" '(0 128 255) "5240672d7b51756b829ad0ef8d9468b7a078afa2f410484fd3892dab47becb72")
+      (list "bytes-64" (MC:--sha-range 64) "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108")
+      (list "multi-200" (MC:--sha-range 200) "1901da1c9f699b48f6b2636e65cbf73abf99d0441ef67f5c540a42f7051dec6f")))
+  (setq tests
+    (append tests
+      (list
+        (list "boundary-55" (MC:--sha-range 55) "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59")
+        (list "boundary-56" (MC:--sha-range 56) "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562")
+        (list "boundary-63" (MC:--sha-range 63) "29af2686fd53374a36b0846694cc342177e428d1647515f078784d69cdb9e488")
+        (list "boundary-65" (MC:--sha-range 65) "4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781")
+        (list "boundary-127" (MC:--sha-range 127) "92ca0fa6651ee2f97b884b7246a562fa71250fedefe5ebf270d31c546bfea976")
+        (list "boundary-128" (MC:--sha-range 128) "471fb943aa23c511f6f72f8d1652d9c880cfa392ad80503120547703e56a2be5"))))
+  (setq results nil failures nil)
+  (foreach test-case tests
+    (setq bytes (cadr test-case) expected (caddr test-case) r (MC:--sha256-bytes bytes)
+          actual (if (= (cdr (assoc 'status r)) "ok") (cdr (assoc 'digest r)) nil))
+    (setq results (cons (list (cons 'id (car test-case)) (cons 'expected expected)
+                              (cons 'actual actual)
+                              (cons 'pass (if (equal actual expected) T nil))
+                              (cons 'diagnostic (if actual nil (cdr (assoc 'error r))))) results))
+    (if (not (equal actual expected)) (setq failures (cons (car test-case) failures))))
+  (setq invalid (list (list "reject-negative" (list -1))
+                      (list "reject-above-255" (list 256))
+                      (list "reject-real" (list 1.0))
+                      (list "reject-improper-list" (cons 1 2))))
+  (foreach test-case invalid
+    (setq r (MC:--sha256-bytes (cadr test-case)) actual (cdr (assoc 'status r)))
+    (setq results (cons (list (cons 'id (car test-case)) (cons 'expected "error")
+                              (cons 'actual actual)
+                              (cons 'pass (if (equal actual "error") T nil))
+                              (cons 'diagnostic (cdr (assoc 'error r)))) results))
+    (if (not (equal actual "error")) (setq failures (cons (car test-case) failures))))
+  (list (cons 'status (if failures "error" "ok"))
+        (cons 'tests (reverse results))
+        (cons 'errors (reverse failures))
+        (cons 'note "in-memory computational self-test only; no operational integrity authorization"))
+)
+
+;;; M05 result contract. Operational integrity is never true in this batch.
+(defun MC:--integrity-not-run ()
+  (list (cons 'status "not_run") (cons 'hash_algorithm "SHA-256")
+        (cons 'verification_provenance nil) (cons 'expected_entries nil)
+        (cons 'verified_entry_count 0) (cons 'failed_entry_count 0)
+        (cons 'entries nil) (cons 'errors nil) (cons 'warnings nil)
+        (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil) (cons 'conversion_ready nil))
+)
+
+(defun MC:--integrity-result (status provenance expected entries verified failed errors warnings)
+  (list (cons 'status status) (cons 'hash_algorithm "SHA-256")
+        (cons 'verification_provenance provenance) (cons 'expected_entries expected)
+        (cons 'verified_entry_count verified) (cons 'failed_entry_count failed)
+        (cons 'entries entries) (cons 'errors errors) (cons 'warnings warnings)
+        (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil) (cons 'conversion_ready nil))
+)
+
+(defun MC:--integrity-obs-value (obs key)
+  (cdr (assoc key obs))
+)
+
+(defun MC:--integrity-decimal-normalize (value / s i out)
+  (if (not (MC:--str-p value))
+    nil
+    (progn
+      (setq s (MC:--trim value) i 0 out "")
+      (if (or (= s "") (not (MC:--digits-p s)))
+        nil
+        (progn
+          (setq i 1)
+          (while (and (< i (strlen s)) (= (substr s i 1) "0"))
+            (setq i (1+ i)))
+          (setq out (substr s i))
+          (if (= out "") "0" out)))))
+)
+
+(defun MC:--integrity-file-normalize (value)
+  (if (and (MC:--str-p value) (MC:--relfile-ok-p value nil))
+    (vl-string-translate "/" "\\" (MC:--lower (MC:--trim value)))
+    nil)
+)
+
+(defun MC:--integrity-key (record)
+  (strcat (MC:--lower (MC:--trim (cdr (assoc 'source_set_id record)))) "|"
+          (MC:--lower (MC:--trim (cdr (assoc 'side record)))) "|"
+          (MC:--lower (MC:--trim (cdr (assoc 'material_class record)))) "|"
+          (MC:--integrity-file-normalize (cdr (assoc 'file record))))
+)
+
+(defun MC:--integrity-identity-ok-p (record allow-placeholder / keys side material file size digest k valid)
+  (setq keys '(source_set_id side material_class file size_bytes sha256)
+        valid (MC:--session-alist-p record))
+  (if valid
+    (progn
+      (foreach k keys (if (null (assoc k record)) (setq valid nil)))
+      (if valid
+        (progn
+          (setq side (cdr (assoc 'side record)) material (cdr (assoc 'material_class record))
+                file (cdr (assoc 'file record)) size (cdr (assoc 'size_bytes record))
+                digest (cdr (assoc 'sha256 record)))
+          (if (and (MC:--str-p (cdr (assoc 'source_set_id record)))
+                   (/= (MC:--trim (cdr (assoc 'source_set_id record))) "")
+                   (MC:--str-p side)
+                   (member (MC:--lower (MC:--trim side)) '("en" "astm" "asme"))
+                   (MC:--str-p material)
+                   (member (MC:--lower (MC:--trim material)) '("carbon" "stainless"))
+                   (setq file (MC:--integrity-file-normalize file))
+                   (>= (strlen file) 5)
+                   (equal (strcase (substr file (- (strlen file) 3))) ".DWG")
+                   (MC:--integrity-decimal-normalize size)
+                   (MC:--str-p digest)
+                   (if allow-placeholder
+                     (or (MC:--sha256-ok-p digest) (equal digest "-"))
+                     (and (/= digest "-") (MC:--sha256-ok-p digest))))
+            T
+            nil))
+        nil))
+    nil)
+)
+
+(defun MC:--integrity-observation-ok-p (observation / allowed status e valid)
+  (setq allowed '(source_set_id side material_class file size_bytes sha256 status)
+        valid (MC:--session-alist-p observation))
+  (if valid
+    (progn
+      (foreach e observation
+        (if (not (member (car e) allowed)) (setq valid nil)))
+      (if (and valid (MC:--integrity-identity-ok-p observation nil)
+               (assoc 'status observation)
+               (MC:--str-p (cdr (assoc 'status observation))))
+        (progn
+          (setq status (MC:--lower (MC:--trim (cdr (assoc 'status observation)))))
+          (member status '("available" "unavailable")))
+        nil))
+    nil)
+)
+
+(defun MC:--integrity-record-set (expected observations provenance / entries errors warnings verified failed
+                                  e o matches valid-observations expected-keys observation-keys
+                                  sid side material file digest size actual-digest actual-size st diag
+                                  size-norm actual-size-norm)
+  (setq entries nil errors nil warnings nil verified 0 failed 0 valid-observations nil expected-keys nil)
+  (if (not (MC:--proper-list-p expected))
+    (setq errors (list "expected manifest records must be a proper list"))
+    (foreach e expected
+      (if (not (MC:--integrity-identity-ok-p e T))
+        (setq errors (cons "manifest expected record is malformed" errors))
+        (if (member (MC:--integrity-key e) expected-keys)
+          (setq errors (cons (strcat "duplicate expected manifest identity: " (MC:--integrity-key e)) errors))
+          (setq expected-keys (cons (MC:--integrity-key e) expected-keys))))))
+  (if (not (MC:--proper-list-p observations))
+    (setq errors (cons "observations must be a proper list" errors))
+    (foreach o observations
+      (if (not (MC:--integrity-observation-ok-p o))
+        (setq errors (cons "observation is malformed or contains an invalid field" errors))
+        (progn
+          (setq observation-keys (MC:--integrity-key o))
+          (if (member observation-keys (mapcar 'MC:--integrity-key valid-observations))
+            (setq errors (cons (strcat "duplicate observation key: " observation-keys) errors))
+            (setq valid-observations (cons o valid-observations)))))))
+  (setq valid-observations (reverse valid-observations))
+  (if (and (null errors) (MC:--proper-list-p expected))
+    (foreach e expected
+      (setq sid (cdr (assoc 'source_set_id e)) side (cdr (assoc 'side e))
+            material (cdr (assoc 'material_class e)) file (cdr (assoc 'file e))
+            digest (cdr (assoc 'sha256 e)) size (cdr (assoc 'size_bytes e))
+            actual-digest nil actual-size nil size-norm nil actual-size-norm nil
+            matches nil st "verified" diag nil)
+      (setq size-norm (MC:--integrity-decimal-normalize size))
+      (foreach o valid-observations
+        (if (equal (MC:--integrity-key e) (MC:--integrity-key o))
+          (setq matches (cons o matches))))
+      (cond
+        ((or (not (MC:--integrity-identity-ok-p e T)) (equal digest "-"))
+         (setq st "invalid" diag "manifest identity, size or digest is invalid"))
+        ((> (length matches) 1)
+         (setq st "invalid" diag "ambiguous supplied observations for manifest entry"))
+        ((null matches)
+         (setq st "missing" diag "no supplied observation for manifest entry"))
+        (T
+         (setq o (car matches)
+               actual-digest (cdr (assoc 'sha256 o))
+               actual-size (cdr (assoc 'size_bytes o))
+               actual-size-norm (MC:--integrity-decimal-normalize actual-size))
+         (cond
+           ((equal (MC:--lower (MC:--trim (cdr (assoc 'status o)))) "unavailable")
+            (setq st "unavailable" diag "supplied observation reports unavailable"))
+           ((not (MC:--integrity-observation-ok-p o))
+            (setq st "invalid" diag "supplied observation is invalid"))
+           ((or (null size-norm) (null actual-size-norm))
+            (setq st "invalid" diag "file size must be a decimal string"))
+           ((not (equal actual-size-norm size-norm))
+            (setq st "mismatched" diag "actual file size does not match manifest"))
+           ((not (equal actual-digest digest))
+            (setq st "mismatched" diag "actual SHA-256 digest does not match manifest")))))
+      (if (equal st "verified") (setq verified (1+ verified)) (setq failed (1+ failed)))
+      (setq entries (cons (list (cons 'source_set_id sid) (cons 'file file)
+                                (cons 'side side) (cons 'material_class material)
+                                (cons 'status st) (cons 'expected_sha256 digest)
+                                (cons 'actual_sha256 actual-digest)
+                                (cons 'expected_size_bytes size-norm)
+                                (cons 'actual_size_bytes actual-size-norm)
+                                (cons 'diagnostic diag)) entries))
+      (if diag (setq errors (cons (strcat file ": " diag) errors)))))
+  (foreach o valid-observations
+    (if (not (member (MC:--integrity-key o) expected-keys))
+      (progn
+        (setq failed (1+ failed))
+        (setq errors (cons (strcat "unexpected observation: " (MC:--integrity-key o)) errors)))))
+  (setq entries (reverse entries) errors (reverse errors))
+  (MC:--integrity-result
+    (cond ((and (null expected) (null observations)) "not_run")
+          ((null errors) "synthetic_test_passed")
+          (T "failed"))
+    provenance expected entries verified failed errors warnings)
+)
+
+(defun MC:--integrity-expected-from-session (sess / cfg sec out r fields)
+  (setq cfg (cdr (assoc 'manifest (cdr (assoc 'config sess)))) out nil)
+  (setq sec (if cfg (MC:--sect-find (cdr (assoc 'sections cfg)) "files") nil))
+  (if sec
+    (foreach r (cdr (assoc 'records sec))
+      (setq fields (car r))
+      (setq out (cons (list (cons 'source_set_id (nth 0 fields))
+                           (cons 'side (nth 1 fields))
+                           (cons 'material_class (nth 2 fields))
+                           (cons 'file (nth 3 fields))
+                           (cons 'size_bytes (nth 4 fields))
+                           (cons 'modified_utc (nth 5 fields))
+                           (cons 'sha256 (nth 6 fields))) out))))
+  (reverse out)
+)
+
+(defun MC:integrity-result ()
+  (if MC:*session* (cdr (assoc 'integrity MC:*session*)) (MC:--integrity-not-run))
+)
+
+(defun MC:integrity-verified-p ()
+  (if (and MC:*session* (cdr (assoc 'integrity MC:*session*))
+           (cdr (assoc 'integrity_verified (cdr (assoc 'integrity MC:*session*))))) T nil)
+)
+
+(defun MC:integrity-verify-observations (observations / sess v mres pol caught expected result)
+  (setq sess MC:*session*)
+  (if sess
+    (setq MC:*session* (MC:--assoc-set sess 'integrity (MC:--integrity-not-run))))
+  (cond
+    ((null sess)
+     (setq result (MC:--integrity-result "blocked" nil nil nil 0 0
+                                         (list "no active session") nil)))
+    ((not (and (equal (cdr (assoc 'session_mode sess)) "SYNTHETIC_TEST")
+               (equal (cdr (assoc 'init_outcome sess)) "ok")
+               (MC:--required-config-ok-p sess)
+               (equal (cdr (assoc 'status sess)) "ok")
+               (setq v (cdr (assoc 'validation sess)))
+               (equal (cdr (assoc 'status v)) "ok")
+               (cdr (assoc 'semantic_ready v))
+               (setq pol (cdr (assoc 'path_policy sess)))
+               (equal (cdr (assoc 'policy pol)) "CONTRACT_B_STANDARD_USER")
+               (equal (cdr (assoc 'workspace_status pol)) "validated")))
+     (setq result (MC:--integrity-result "blocked" "SYNTHETIC_IN_MEMORY_OBSERVATIONS" nil nil 0 0
+                                         (list "successful synthetic initialization, raw readiness, semantic readiness and Contract B workspace validation are required") nil)))
+    (T
+     (setq mres (cdr (assoc 'manifest v)))
+     (if (or (null mres) (not (equal (cdr (assoc 'status mres)) "ok")))
+       (setq result (MC:--integrity-result "blocked" "SYNTHETIC_IN_MEMORY_OBSERVATIONS" nil nil 0 0
+                                           (list "M03 manifest validation is not successful") nil))
+       (progn
+         (setq caught (vl-catch-all-apply 'MC:--integrity-expected-from-session (list sess)))
+         (if (vl-catch-all-error-p caught)
+           (setq result (MC:--integrity-result "failed" "SYNTHETIC_IN_MEMORY_OBSERVATIONS" nil nil 0 0
+                                               (list (strcat "M05 expected-record extraction failed: " (vl-catch-all-error-message caught))) nil))
+           (progn
+             (setq expected caught)
+             (setq caught (vl-catch-all-apply 'MC:--integrity-record-set
+                                              (list expected observations "SYNTHETIC_IN_MEMORY_OBSERVATIONS")))
+             (if (vl-catch-all-error-p caught)
+               (setq result (MC:--integrity-result "failed" "SYNTHETIC_IN_MEMORY_OBSERVATIONS"
+                                                   expected nil 0 0
+                                                   (list (strcat "M05 observation verification failed: " (vl-catch-all-error-message caught))) nil))
+                (setq result caught))))))))
+  (if sess (setq MC:*session* (MC:--assoc-set MC:*session* 'integrity result)))
+  result
+)
+
+(defun MC:integrity-report ( / r lines e)
+  (setq r (MC:integrity-result))
+  (setq lines (list (strcat "M05 integrity status : " (cdr (assoc 'status r)))
+                    (strcat "Provenance : " (if (cdr (assoc 'verification_provenance r))
+                                                (cdr (assoc 'verification_provenance r)) "none"))
+                    (strcat "Verified entries : " (itoa (cdr (assoc 'verified_entry_count r))))
+                    (strcat "Failed entries : " (itoa (cdr (assoc 'failed_entry_count r))))
+                    "Operational integrity_verified : no"
+                    "Reference processing allowed : no"))
+  (foreach e (cdr (assoc 'errors r)) (setq lines (append lines (list (strcat "error: " e)))))
+  lines
+)
+
+(defun MC:integrity-self-test ( / expected positive negative good bad cases errors result)
+  (setq expected
+    (list (list (cons 'source_set_id "TEST-SET") (cons 'side "EN")
+                (cons 'material_class "carbon") (cons 'file "TEST\\REFERENCE.DWG")
+                (cons 'size_bytes "0003") (cons 'modified_utc "2026-01-01T00:00:00Z")
+                (cons 'sha256 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))))
+  (setq positive
+    (list (list (cons 'source_set_id "TEST-SET") (cons 'side "en")
+                (cons 'material_class "carbon") (cons 'file "test/reference.dwg")
+                (cons 'size_bytes "3")
+                (cons 'sha256 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                (cons 'status "available"))))
+  (setq negative
+    (list (list (cons 'source_set_id "TEST-SET") (cons 'side "EN")
+                (cons 'material_class "carbon") (cons 'file "TEST\\REFERENCE.DWG")
+                (cons 'size_bytes "3")
+                (cons 'sha256 "0000000000000000000000000000000000000000000000000000000000000000")
+                (cons 'status "available"))))
+  (setq good (MC:--integrity-record-set expected positive "SYNTHETIC_IN_MEMORY_SELF_TEST"))
+  (setq bad (MC:--integrity-record-set expected negative "SYNTHETIC_IN_MEMORY_SELF_TEST"))
+  (setq errors nil)
+  (if (or (not (equal (cdr (assoc 'status good)) "synthetic_test_passed"))
+          (/= (cdr (assoc 'verified_entry_count good)) 1)
+          (/= (cdr (assoc 'failed_entry_count good)) 0)
+          (cdr (assoc 'integrity_verified good))
+          (cdr (assoc 'reference_processing_allowed good)))
+    (setq errors (cons "positive verification case failed" errors)))
+  (if (or (not (equal (cdr (assoc 'status bad)) "failed"))
+          (/= (cdr (assoc 'verified_entry_count bad)) 0)
+          (/= (cdr (assoc 'failed_entry_count bad)) 1)
+          (null (cdr (assoc 'errors bad)))
+          (cdr (assoc 'integrity_verified bad))
+          (cdr (assoc 'reference_processing_allowed bad)))
+    (setq errors (cons "negative verification case failed" errors)))
+  (setq cases (list (list (cons 'id "matching") (cons 'result good))
+                    (list (cons 'id "tampered_digest") (cons 'result bad))))
+  (setq result (list (cons 'status (if errors "error" "ok"))
+                     (cons 'cases cases) (cons 'errors (reverse errors))
+                     (cons 'integrity_verified nil)
+                     (cons 'reference_processing_allowed nil)
+                     (cons 'reference_data_ready nil)
+                     (cons 'conversion_ready nil)
+                     (cons 'note "in-memory computational self-test only; no operational integrity authorization")))
+  result
+)
+
+;;; ---------------------------------------------------------------------------
+;;; SECTION 3E - Contract B standard-user synthetic workspace validation
 ;;; ---------------------------------------------------------------------------
 ;;; Synthetic-test-only path policy using documented Visual LISP COM calls to
 ;;; Scripting.FileSystemObject. No registry, shell, DLL, network or elevation.
@@ -2043,6 +2625,7 @@
     (cons 'synthetic_provenance nil)
     (cons 'path_policy (MC:--path-policy-default))
     (cons 'validation (MC:--validation-state "not_run"))
+    (cons 'integrity (MC:--integrity-not-run))
     (cons 'reference_data_ready nil)
     (cons 'events nil))
 )
@@ -2695,8 +3278,9 @@
   (MC:--settings-get sess key)
 )
 
-;;; Stage 3.3: reference data, integrity verification and conversion remain
-;;; unavailable and unauthorized, so conversion readiness is always nil.
+;;; Stage 3.4: binary reference access, operational integrity verification and
+;;; conversion remain unavailable and unauthorized, so conversion readiness is
+;;; always nil.
 (defun MC:conversion-ready-p ()
   nil
 )
@@ -2793,7 +3377,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.3 semantic validation development (M03/M04)")
+                            " - Stage 3.4 M05 in-memory integrity development")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
