@@ -2,13 +2,14 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M05 foundation, semantic validation and in-memory integrity.
+;;; STAGE 3.4 - M00-M06 foundation and synthetic ObjectDBX diagnostics.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
 ;;;   M03 Semantic configuration validation
 ;;;   M04 Runtime settings validation and resolution
-;;;   M05 In-memory SHA-256 and reference-manifest verification foundation
+;;;   M05 SHA-256 and synthetic integrity verification
+;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -28,11 +29,11 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   binary reference-file access and ObjectDBX loading (M06/M07), matching
+;;;   production reference access, reference extraction (M07), matching
 ;;;   (M08/M09), classification (M10), drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
-;;;   M05 reads only allowlisted synthetic binary fixtures. Production reference
+;;;   M06 opens only digest-checked synthetic inputs. Production reference
 ;;;   processing and drawing conversion remain unauthorized and disabled.
 ;;;
 ;;; LOADING CONTRACT (Stage 3.2 correction)
@@ -325,10 +326,11 @@
         cur-name nil cur-line nil cur-kv nil cur-rec nil
         lineno 0 seen nil)
   (cond
-    ((not (if (eq access-mode 'synthetic)
-            (and sess (MC:--synthetic-config-access-p sess path))
-            (MC:--file-exists-p path)))
-     (setq errs (cons (if (eq access-mode 'synthetic)
+    ((not (cond
+            ((eq access-mode 'synthetic) (and sess (MC:--synthetic-config-access-p sess path)))
+            ((eq access-mode 'dbx-meta) (MC:--workspace-authorized-p sess path 'dbx-meta))
+            ((eq access-mode 'production) (MC:--file-exists-p path))))
+     (setq errs (cons (if (member access-mode '(synthetic dbx-meta))
                         (strcat "file not found or not authorized for synthetic access: " path)
                         (strcat "file not found: " path))
                       errs)))
@@ -364,6 +366,9 @@
           (if (MC:--record-like-p t1)
             (setq errs (cons (strcat "line " (itoa lineno) ": record-like line containing '|' outside a designated record section") errs))
             (setq warns (cons (strcat "line " (itoa lineno) ": content before first section ignored") warns))))
+         ;; The existing synthetic manifest ends with an unprefixed footer.
+         ((and (eq access-mode 'dbx-meta) (equal cur-name "files")
+               (equal t1 "END OF synthetic_reference_manifest.txt")) nil)
          ((member cur-name record-sections)
           (setq fields (mapcar 'MC:--trim (MC:--split t1 "|")))
           (setq exp (cdr (assoc cur-name expected-counts)))
@@ -2343,15 +2348,6 @@
   result
 )
 
-;;; ---------------------------------------------------------------------------
-;;; SECTION 3E - Contract B standard-user synthetic workspace validation
-;;; ---------------------------------------------------------------------------
-;;; Synthetic-test-only path policy using documented Visual LISP COM calls to
-;;; Scripting.FileSystemObject. No registry, shell, DLL, network or elevation.
-;;; SUCCESS IS NOT PROOF OF PHYSICAL LOCALITY. Known residual limitations:
-;;; SUBST drives appear as fixed drives; reparse tag/target cannot be read;
-;;; resolution may occur before inspection; TOCTOU cannot be eliminated.
-
 ;;; Batch 2. Only the closed fixture set below may reach LoadFromFile.
 ;;; Size and Contract B checks cannot rule out replacement between check
 ;;; and load, drive substitution, sync or aliases. No physical locality proof.
@@ -2394,7 +2390,7 @@
     (strcat root "\\integrity_fixtures\\" name))
 )
 
-(defun MC:--binary-read (stream name / path size loaded data bytes hash)
+(defun MC:--binary-read (stream name / path size)
   (vlax-put-property stream 'Type 1)
   (vlax-invoke stream 'Open)
   (setq path (MC:--binary-path name))
@@ -2406,56 +2402,74 @@
     (T
      (setq size (fix size))
      (vlax-invoke-method stream 'LoadFromFile path)
-     (setq loaded (vlax-get-property stream 'Size))
-     (if (eq (type loaded) 'VARIANT)
-       (setq loaded (vl-catch-all-apply 'vlax-variant-value (list loaded))))
-     (cond
-       ((or (not (numberp loaded)) (/= loaded size))
-        (MC:--binary-result "error" size nil "Stream size changed during load"))
-       (T
-        (if (> size 0)
-          (progn
-            (setq data (vlax-invoke-method stream 'Read size))
-            (if (eq (type data) 'VARIANT) (setq data (vlax-variant-value data)))
-            (if (and (eq (type data) 'SAFEARRAY)
-                     ;; COM VT_UI1 (17) is an unsigned byte.
-                     (= (vlax-safearray-type data) 17)
-                     (= (vlax-safearray-get-dim data) 1))
-              (setq bytes (vlax-safearray->list data)))))
-        (if (and (MC:--sha-bytes-ok-p bytes) (= (length bytes) size))
-          (progn
-            (setq hash (MC:sha256-bytes bytes))
-            (MC:--binary-result (cdr (assoc 'status hash)) size
-                               (cdr (assoc 'digest hash)) (cdr (assoc 'error hash))))
-          (MC:--binary-result "error" size nil "Invalid byte array or read count"))))))
+     (MC:--stream-hash stream size)))
 )
 
-(defun MC:--binary-run (name / path stream result state closed released cleanup-error)
+;;; Shared only after an authorized, size-bounded LoadFromFile.
+(defun MC:--stream-hash (stream size / loaded data bytes hash)
+  (setq loaded (vlax-get-property stream 'Size))
+  (if (eq (type loaded) 'VARIANT)
+    (setq loaded (vl-catch-all-apply 'vlax-variant-value (list loaded))))
+  (cond
+    ((or (not (numberp loaded)) (/= loaded size))
+     (MC:--binary-result "error" size nil "Stream size changed during load"))
+    (T
+     (if (> size 0)
+       (progn
+         (setq data (vlax-invoke-method stream 'Read size))
+         (if (eq (type data) 'VARIANT) (setq data (vlax-variant-value data)))
+         (if (and (eq (type data) 'SAFEARRAY)
+                  ;; COM VT_UI1 (17) is an unsigned byte.
+                  (= (vlax-safearray-type data) 17)
+                  (= (vlax-safearray-get-dim data) 1))
+           (setq bytes (vlax-safearray->list data)))))
+     (if (and (MC:--sha-bytes-ok-p bytes) (= (length bytes) size))
+       (progn
+         (setq hash (MC:sha256-bytes bytes))
+         (MC:--binary-result (cdr (assoc 'status hash)) size
+                            (cdr (assoc 'digest hash)) (cdr (assoc 'error hash))))
+       (MC:--binary-result "error" size nil "Invalid byte array or read count"))))
+)
+
+(defun MC:--binary-run (name / path stream result)
   (setq path (MC:--binary-path name))
   (if (not (and path (MC:--workspace-authorized-p MC:*session* path 'binary-size)))
     (MC:--binary-result "blocked" nil nil "Invalid session, filename, missing fixture or Contract B denial")
     (progn
       (setq stream (vlax-create-object "ADODB.Stream"))
       (setq result (vl-catch-all-apply 'MC:--binary-read (list stream name)))
-      (setq state (vl-catch-all-apply 'vlax-get-property (list stream 'State)))
-      (if (eq (type state) 'VARIANT)
-        (setq state (vl-catch-all-apply 'vlax-variant-value (list state))))
-      ;; Only close when the adStateOpen bit is set. Always attempt release.
-      (if (and (eq (type state) 'INT) (= 1 (logand state 1)))
-        (setq closed (vl-catch-all-apply 'vlax-invoke-method (list stream 'Close))))
-      (setq released (vl-catch-all-apply 'vlax-release-object (list stream)))
-      (setq cleanup-error
-        (cond
-          ((not (and (eq (type state) 'INT) (or (= state 0) (= 1 (logand state 1)))))
-           "ADODB.Stream state could not be confirmed")
-          ((vl-catch-all-error-p closed) "ADODB.Stream close failed")
-          ((vl-catch-all-error-p released) "ADODB.Stream release failed")))
-      ;; The public wrapper reports the original exception. Keep structured errors first.
-      (if (or (vl-catch-all-error-p result) (null cleanup-error))
-        result
-        (MC:--assoc-set
-          (MC:--binary-result "error" (cdr (assoc 'size_bytes result)) nil nil)
-          'errors (append (cdr (assoc 'errors result)) (list cleanup-error))))))
+      (MC:--stream-finish stream result nil)))
+)
+
+(defun MC:--stream-finish (stream result dbx / state closed released cleanup-error)
+  (setq state (vl-catch-all-apply 'vlax-get-property (list stream 'State)))
+  (if (eq (type state) 'VARIANT)
+    (setq state (vl-catch-all-apply 'vlax-variant-value (list state))))
+  ;; Only close when the adStateOpen bit is set. Always attempt release.
+  (if (and (eq (type state) 'INT) (= 1 (logand state 1)))
+    (setq closed (vl-catch-all-apply 'vlax-invoke-method (list stream 'Close))))
+  (setq released (vl-catch-all-apply 'vlax-release-object (list stream)))
+  (setq cleanup-error
+    (cond
+      ((not (and (eq (type state) 'INT) (or (= state 0) (= 1 (logand state 1)))))
+       "ADODB.Stream state could not be confirmed")
+      ((vl-catch-all-error-p closed) "ADODB.Stream close failed")
+      ((or (vl-catch-all-error-p released) (and dbx (not (equal released 0))))
+       "ADODB.Stream release failed")))
+  ;; The public wrapper reports the original exception. Keep structured errors first.
+  (cond
+    ((null cleanup-error) result)
+    (dbx
+     (MC:--assoc-set (MC:--dbx-result "cleanup_failed" nil) 'errors
+       (append (if (vl-catch-all-error-p result)
+                 (list (MC:--exception-message "DWG hashing" result))
+                 (cdr (assoc 'errors result)))
+               (list cleanup-error))))
+    ((vl-catch-all-error-p result) result)
+    (T
+     (MC:--assoc-set
+       (MC:--binary-result "error" (cdr (assoc 'size_bytes result)) nil nil)
+       'errors (append (cdr (assoc 'errors result)) (list cleanup-error)))))
 )
 
 (defun MC:sha256-synthetic-file (name / result)
@@ -2481,6 +2495,198 @@
         (MC:--assoc-set (MC:--binary-result (if failures "error" "ok") nil nil nil)
                         'errors (reverse failures)))
 )
+
+;;; ---------------------------------------------------------------------------
+;;; M06 - disposable synthetic ObjectDBX access. No editor document, extraction,
+;;; writes or operational authorization. The synthetic schema and manifest are
+;;; independent of the five initialization fixtures. Never learn a digest here.
+;;; ---------------------------------------------------------------------------
+
+(defun MC:--dbx-files ()
+  '(("Synthetic_EN_Test.dwg" "syn_en_stainless" "EN")
+    ("Synthetic_ASTM_Test.dwg" "syn_astm_stainless" "ASTM"))
+)
+
+(defun MC:--dbx-root ( / sess root)
+  (setq sess MC:*session*)
+  (if (and (MC:--binary-ready-p sess)
+           (setq root (MC:--path-norm (cdr (assoc 'synthetic_data (cdr (assoc 'paths sess))))))
+           (equal root (MC:--path-norm (MC:--path-join (cdr (assoc 'root sess)) "Tests\\Synthetic_Data")))
+           (MC:--workspace-authorized-p sess root 'workspace-root))
+    root)
+)
+
+(defun MC:--dbx-path (name / root dir)
+  (if (and (MC:--str-p name) (assoc name (MC:--dbx-files))
+           (setq root (MC:--dbx-root))
+           (setq dir (strcat root "\\synthetic_reference_dwgs"))
+           (MC:--workspace-authorized-p MC:*session* dir 'reference-dir))
+    (strcat dir "\\" (MC:--lower name)))
+)
+
+(defun MC:--dbx-result (status msg)
+  (list (cons 'status status) (cons 'errors (if msg (list msg) nil))
+        (cons 'confidential_production_authorized nil)
+        (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil) (cons 'conversion_ready nil))
+)
+
+;;; Pin both enabled identities to the documented test schema. Reuse M02 for
+;;; parsing and M03 for the seven fields, timestamp and set/file consistency.
+(defun MC:--dbx-expected (name / root schema manifest sections meta policy files
+                          spec sec sets row fields item seen found bad)
+  (if (setq root (MC:--dbx-root))
+    (progn
+      (setq schema (MC:--parse-config-core (strcat root "\\synthetic_reference_schema.txt")
+                     "synthetic" nil nil 'dbx-meta MC:*session*)
+            manifest (MC:--parse-config-core (strcat root "\\synthetic_reference_manifest.txt")
+                       "synthetic" '("files") '(("files" . 7)) 'dbx-meta MC:*session*)
+            sections (cdr (assoc 'sections schema))
+            policy (MC:--sect-find sections "integrity")
+            meta (MC:--sect-find (cdr (assoc 'sections manifest)) "meta")
+            files (MC:--sect-find (cdr (assoc 'sections manifest)) "files"))
+      (setq bad
+        (not (and (equal (cdr (assoc 'status schema)) "ok")
+                  (equal (cdr (assoc 'status manifest)) "ok")
+                  (null (MC:--semantic-meta-errors schema "schema" "synthetic" '("status")))
+                  (null (MC:--semantic-meta-errors manifest "manifest" "synthetic" '("status")))
+                  (equal (MC:--sect-val (MC:--sect-find sections "meta") "status") "test_only")
+                  (equal (MC:--sect-val meta "status") "test_only")
+                  (equal (MC:--sect-val meta "hash_algorithm") "SHA-256")
+                  (equal (MC:--sect-val policy "hash_algorithm") "SHA-256")
+                  (equal (MC:--sect-val policy "manifest_file") "synthetic_reference_manifest.txt")
+                  (equal (MC:--sect-val policy "verify_before_read") "on")
+                  (equal (MC:--sect-val policy "on_mismatch") "abort") files)))
+      (foreach spec (MC:--dbx-files)
+        (setq sec (MC:--sect-find sections (strcat "reference_set:" (cadr spec))))
+        (if (and (equal (MC:--sect-val sec "file") (car spec))
+                 (equal (MC:--sect-val sec "side") (caddr spec))
+                 (equal (MC:--sect-val sec "material_class") "stainless")
+                 (equal (MC:--sect-val sec "enabled") "on"))
+          (setq sets (cons (list (cadr spec) (caddr spec) "stainless" T) sets))
+          (setq bad T)))
+      (foreach row (cdr (assoc 'records files))
+        (setq fields (car row) item (nth 3 fields))
+        (if (or (not (assoc item (MC:--dbx-files))) (member item seen)
+                (MC:--manifest-record-errors fields (cadr row) sets sections)
+                (equal (nth 6 fields) "-"))
+          (setq bad T)
+          (progn
+            (setq seen (cons item seen))
+            (if (equal name item) (setq found fields)))))
+      (if (not bad) found)))
+)
+
+;;; Separate 256 KiB ceiling for small test drawings only. Batch 2 remains
+;;; limited to 4096 bytes. LoadFromFile is not atomic with path or size checks.
+(defun MC:--dbx-read (stream name expected / path size)
+  (vlax-put-property stream 'Type 1)
+  (vlax-invoke stream 'Open)
+  (cond
+    ((not (and (setq path (MC:--dbx-path name))
+               (setq size (MC:--workspace-authorized-p MC:*session* path 'dbx-size))))
+     (MC:--binary-result "unauthorized" nil nil "DWG path failed revalidation"))
+    ((or (> size 262144) (<= size 0) (/= size (fix size)) (/= size expected))
+     (MC:--binary-result "integrity_mismatch" nil nil "DWG size changed before load"))
+    (T
+     (vlax-invoke-method stream 'LoadFromFile path)
+     (MC:--stream-hash stream (fix size))))
+)
+
+(defun MC:--dbx-hash (name size / stream result)
+  (setq stream (vlax-create-object "ADODB.Stream"))
+  (setq result (vl-catch-all-apply 'MC:--dbx-read (list stream name size)))
+  (MC:--stream-finish stream result T)
+)
+
+;;; Only this function may invoke AxDbDocument.Open. Recompute integrity from
+;;; actual bytes on every attempt. No caller-supplied observations or cached pass.
+(defun MC:--dbx-open (doc name / path size fields hash opened)
+  (cond
+    ((not (setq path (MC:--dbx-path name)))
+     (MC:--dbx-result "unauthorized" "Invalid name or unauthorized synthetic reference directory"))
+    ((not (setq size (MC:--workspace-authorized-p MC:*session* path 'dbx-size)))
+     (if (MC:--workspace-authorized-p MC:*session* path 'dbx-missing)
+       (MC:--dbx-result "missing_dwg" (strcat "Missing synthetic DWG: " name))
+       (MC:--dbx-result "unauthorized" "Contract B denied DWG access or metadata unavailable")))
+    ((not (setq fields (MC:--dbx-expected name)))
+     (MC:--dbx-result "integrity_unavailable" "Missing, invalid or ambiguous synthetic schema/manifest evidence"))
+    ((or (<= size 0) (> size 262144) (/= size (fix size)))
+     (MC:--dbx-result "size_rejected" "Synthetic DWG must be 1..262144 bytes"))
+    ((not (equal (itoa (fix size)) (MC:--integrity-decimal-normalize (nth 4 fields))))
+     (MC:--dbx-result "integrity_mismatch" "DWG size differs from synthetic manifest"))
+    ((vl-catch-all-error-p (setq hash (vl-catch-all-apply 'MC:--dbx-hash (list name size))))
+     (MC:--dbx-result "integrity_unavailable" (MC:--exception-message "DWG hashing" hash)))
+    ((not (equal (cdr (assoc 'status hash)) "ok"))
+     (MC:--assoc-set (MC:--dbx-result (cdr (assoc 'status hash)) nil)
+                     'errors (cdr (assoc 'errors hash))))
+    ((not (equal (cdr (assoc 'digest hash)) (nth 6 fields)))
+     (MC:--dbx-result "integrity_mismatch" "DWG SHA-256 differs from synthetic manifest"))
+    ((not (and (equal path (MC:--dbx-path name))
+               (equal size (MC:--workspace-authorized-p MC:*session* path 'dbx-size))))
+     (MC:--dbx-result "unauthorized" "DWG authorization or size changed before ObjectDBX open"))
+    ((vl-catch-all-error-p (setq opened (vl-catch-all-apply 'vlax-invoke-method (list doc 'Open path))))
+     (MC:--dbx-result "open_failed" (MC:--exception-message "AxDbDocument.Open" opened)))
+    (T (MC:--dbx-result "ok" nil)))
+)
+
+;;; Use the running host's major version (AutoCAD 2026 = 25). The application
+;;; is borrowed. Only the new AxDbDocument is owned and released here.
+(defun MC:--dbx-create ( / major)
+  (vl-load-com)
+  (setq major (atoi (getvar "ACADVER")))
+  (if (> major 0)
+    (vla-GetInterfaceObject (vlax-get-acad-object)
+      (strcat "ObjectDBX.AxDbDocument." (itoa major))))
+)
+
+(defun MC:--dbx-run (name / doc result released)
+  (cond
+    ((not (MC:--dbx-path name))
+     (MC:--dbx-result "unauthorized" "Requires an allowlisted filename and validated synthetic session"))
+    ((not (MC:--workspace-vla-p (setq doc (vl-catch-all-apply 'MC:--dbx-create nil))))
+     (MC:--dbx-result "objectdbx_unavailable" (MC:--exception-message "ObjectDBX creation" doc)))
+    (T
+     (setq result (vl-catch-all-apply 'MC:--dbx-open (list doc name)))
+     ;; Release without Close, Save or SaveAs, including after a failed Open.
+     (setq released (vl-catch-all-apply 'vlax-release-object (list doc)))
+     (if (vl-catch-all-error-p result)
+       (setq result (MC:--dbx-result "error" (MC:--exception-message "Synthetic DWG check" result))))
+     (if (or (vl-catch-all-error-p released) (not (equal released 0)))
+       (setq result
+         (MC:--assoc-set (MC:--dbx-result "cleanup_failed" nil) 'errors
+           (append (cdr (assoc 'errors result)) (list "ObjectDBX release did not confirm zero references")))))
+     (cons (cons 'objectdbx_available T) result)))
+)
+
+;;; Public diagnostic. Accepts a canonical filename only. No live COM object
+;;; escapes, and no session readiness or operational authorization is changed.
+(defun MC:objectdbx-synthetic-open (name / result)
+  (setq result (vl-catch-all-apply 'MC:--dbx-run (list name)))
+  (if (vl-catch-all-error-p result)
+    (MC:--dbx-result "error" (MC:--exception-message "ObjectDBX diagnostic" result))
+    result)
+)
+
+(defun MC:objectdbx-self-test ( / item result cases failures)
+  (foreach item (MC:--dbx-files)
+    (setq result (MC:objectdbx-synthetic-open (car item)))
+    (setq cases (cons (cons (cons 'file (car item)) result) cases))
+    (if (not (equal (cdr (assoc 'status result)) "ok"))
+      (setq failures (cons (strcat (car item) ": " (cdr (assoc 'status result))) failures))))
+  (cons (cons 'tests (reverse cases))
+        (MC:--assoc-set (MC:--dbx-result (if failures "failed" "ok") nil)
+                        'errors (reverse failures)))
+)
+
+;;; ---------------------------------------------------------------------------
+;;; SECTION 3E - Contract B standard-user synthetic workspace validation
+;;; ---------------------------------------------------------------------------
+;;; Synthetic-test-only path policy using documented Visual LISP COM calls to
+;;; Scripting.FileSystemObject. No registry, shell, DLL, network or elevation.
+;;; SUCCESS IS NOT PROOF OF PHYSICAL LOCALITY. Known residual limitations:
+;;; SUBST drives appear as fixed drives; reparse tag/target cannot be read;
+;;; resolution may occur before inspection; TOCTOU cannot be eliminated.
 
 (defun MC:--workspace-vla-p (obj)
   (and obj (not (vl-catch-all-error-p obj)) (eq (type obj) 'VLA-OBJECT))
@@ -2629,6 +2835,19 @@
        (equal norm (strcat root "\\synthetic_reference_dwgs")))
       ((eq purpose 'validation-dir)
        (equal norm fixroot))
+      ((member purpose '(dbx-meta dbx-size dbx-missing))
+       (and (equal sess MC:*session*) (MC:--binary-ready-p sess)
+            (equal root (MC:--path-norm (MC:--path-join (cdr (assoc 'root sess)) "Tests\\Synthetic_Data")))
+            (equal path norm)
+            (if (eq purpose 'dbx-meta)
+              (or (equal norm (strcat root "\\synthetic_reference_schema.txt"))
+                  (equal norm (strcat root "\\synthetic_reference_manifest.txt")))
+              (progn
+                (setq fixroot (strcat root "\\synthetic_reference_dwgs\\"))
+                (and (> (strlen norm) (strlen fixroot))
+                     (equal (substr norm 1 (strlen fixroot)) fixroot)
+                     (member (substr norm (1+ (strlen fixroot)))
+                             (mapcar '(lambda (row) (MC:--lower (car row))) (MC:--dbx-files))))))))
       ((eq purpose 'binary-size)
        (setq fixroot (strcat root "\\integrity_fixtures\\"))
        (and (equal sess MC:*session*) (MC:--binary-ready-p sess)
@@ -2652,7 +2871,7 @@
     nil)
 )
 
-;;; Binary-size returns the checked file size (zero is truthy), or nil.
+;;; Binary-size and dbx-size return the checked file size (zero is truthy), or nil.
 ;;; All existing purposes retain their boolean contract.
 (defun MC:--workspace-path-check (sess path purpose / norm tail fso obj attr ok objs lc)
   (setq ok nil)
@@ -2670,9 +2889,15 @@
               (setq fso (vl-catch-all-apply 'vlax-create-object (list "Scripting.FileSystemObject")))
               (if (MC:--workspace-vla-p fso)
                 (progn
-                  (if (member purpose '(config binary-size))
-                    (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFile norm)))
-                    (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFolder norm))))
+                  (cond
+                    ((eq purpose 'dbx-missing)
+                     (setq attr (vl-catch-all-apply 'vlax-invoke-method (list fso 'FileExists norm)))
+                     (if (eq (type attr) 'VARIANT)
+                       (setq attr (vl-catch-all-apply 'vlax-variant-value (list attr))))
+                     (setq ok (equal attr :vlax-false)))
+                    ((member purpose '(config binary-size dbx-meta dbx-size))
+                     (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFile norm))))
+                    (T (setq obj (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFolder norm)))))
                   (if (MC:--workspace-vla-p obj)
                     (progn
                       (setq objs (cons obj objs))
@@ -2681,7 +2906,7 @@
                                (eq (type attr) 'INT)
                                (>= attr 0)
                                (= 0 (logand attr 1024)))
-                        (if (eq purpose 'binary-size)
+                        (if (member purpose '(binary-size dbx-size))
                           (progn
                             (setq attr (vl-catch-all-apply 'vlax-get-property (list obj 'Size)))
                             (if (eq (type attr) 'VARIANT)
@@ -3522,7 +3747,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M05 synthetic binary integrity")
+                            " - Stage 3.4 M06 synthetic ObjectDBX")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -3638,5 +3863,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M05 synthetic binary hashing) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M06 synthetic ObjectDBX) loaded. Command: MC")
 (princ)
