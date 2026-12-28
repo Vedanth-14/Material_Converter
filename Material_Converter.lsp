@@ -2,7 +2,7 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M06 foundation and synthetic ObjectDBX diagnostics.
+;;; STAGE 3.4 - M00-M07 foundation and synthetic reference inspection.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
@@ -10,6 +10,7 @@
 ;;;   M04 Runtime settings validation and resolution
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
+;;;   M07 Raw entity inspection, conservative grid candidates and schema mapping
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -29,7 +30,7 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   production reference access, reference extraction (M07), matching
+;;;   production reference access, matching
 ;;;   (M08/M09), classification (M10), drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
@@ -2640,7 +2641,11 @@
       (strcat "ObjectDBX.AxDbDocument." (itoa major))))
 )
 
-(defun MC:--dbx-run (name / doc result released)
+(defun MC:--dbx-run (name)
+  (MC:--dbx-run-task name nil)
+)
+
+(defun MC:--dbx-run-task (name task / doc result released)
   (cond
     ((not (MC:--dbx-path name))
      (MC:--dbx-result "unauthorized" "Requires an allowlisted filename and validated synthetic session"))
@@ -2648,6 +2653,9 @@
      (MC:--dbx-result "objectdbx_unavailable" (MC:--exception-message "ObjectDBX creation" doc)))
     (T
      (setq result (vl-catch-all-apply 'MC:--dbx-open (list doc name)))
+     (if (and (member task '(inspect extract)) (not (vl-catch-all-error-p result))
+              (equal (cdr (assoc 'status result)) "ok"))
+       (setq result (vl-catch-all-apply 'MC:--ref-work (list doc name task))))
      ;; Release without Close, Save or SaveAs, including after a failed Open.
      (setq released (vl-catch-all-apply 'vlax-release-object (list doc)))
      (if (vl-catch-all-error-p result)
@@ -2666,6 +2674,357 @@
   (if (vl-catch-all-error-p result)
     (MC:--dbx-result "error" (MC:--exception-message "ObjectDBX diagnostic" result))
     result)
+)
+
+;;; M07 pure geometry. One complete rectangular grid per layout is supported.
+;;; Coordinates remain in WCS. Tolerance is 1e-6 drawing units, with no snapping.
+;;; Partial lines, multiple grids, rotated planes and uncertain text fail closed.
+(defun MC:--ref-val (record key) (cdr (assoc key record)))
+
+(defun MC:--ref-point-p (p)
+  (and (MC:--proper-list-p p) (= (length p) 3)
+       (numberp (car p)) (numberp (cadr p)) (numberp (caddr p)))
+)
+
+(defun MC:--ref-axis (values / sorted previous bad value)
+  (setq sorted (vl-sort values '<))
+  (foreach value sorted
+    (if (and previous (< (- value previous) 0.000001)) (setq bad T))
+    (setq previous value))
+  (if (not bad) sorted)
+)
+
+(defun MC:--ref-grid (entities / lines texts errors xs ys e a b normal rot
+                       xmin xmax ymin ymax plane cells r c hits text box lo hi
+                       handles used bounds ignored key)
+  (foreach e entities
+    (cond
+      ((equal (MC:--ref-val e 'type) "AcDbLine") (setq lines (cons e lines)))
+      ((member (MC:--ref-val e 'type) '("AcDbText" "AcDbMText")) (setq texts (cons e texts)))
+      ((not (equal (MC:--ref-val e 'type) "AcDbTable"))
+       (setq errors (cons "unsupported_geometry: non-LINE/TEXT entity in layout" errors)))))
+  (foreach e lines
+    (setq a (MC:--ref-val e 'start) b (MC:--ref-val e 'end))
+    (cond
+      ((not (and (MC:--ref-point-p a) (MC:--ref-point-p b)))
+       (setq errors (cons "invalid_line_coordinates" errors)))
+      ((or (/= (caddr a) (caddr b)) (and plane (/= plane (caddr a))))
+       (setq errors (cons "unsupported_geometry: non-coplanar line" errors)))
+      ((and (= (car a) (car b)) (/= (cadr a) (cadr b)))
+       (setq xs (cons (car a) xs) plane (caddr a)))
+      ((and (= (cadr a) (cadr b)) (/= (car a) (car b)))
+       (setq ys (cons (cadr a) ys) plane (caddr a)))
+      (T (setq errors (cons "unsupported_geometry: diagonal or zero-length line" errors)))))
+  (if (or (< (length xs) 2) (< (length ys) 2))
+    (setq errors (cons "no_complete_rectangular_grid" errors)))
+  (if (null errors)
+    (progn
+      (setq xs (MC:--ref-axis xs) ys (MC:--ref-axis ys))
+      (if (or (null xs) (null ys)) (setq errors (cons "ambiguous_boundaries: near-coincident coordinates" errors)))))
+  (if (null errors)
+    (progn
+      (setq xmin (car xs) xmax (last xs) ymin (car ys) ymax (last ys))
+      (foreach e lines
+        (setq a (MC:--ref-val e 'start) b (MC:--ref-val e 'end))
+        (if (= (car a) (car b))
+          (setq key (list 'vertical (car a))
+                bounds (and (= (min (cadr a) (cadr b)) ymin) (= (max (cadr a) (cadr b)) ymax)))
+          (setq key (list 'horizontal (cadr a))
+                bounds (and (= (min (car a) (car b)) xmin) (= (max (car a) (car b)) xmax))))
+        (if (or (member key handles) (not bounds))
+          (setq errors (cons "ambiguous_boundaries: duplicate or partial grid line" errors)))
+        (setq handles (cons key handles)))
+      (if (> (* (1- (length xs)) (1- (length ys))) 10000)
+        (setq errors (cons "grid_cell_limit_exceeded" errors)))))
+  (if (null errors)
+    (progn
+      (setq ys (reverse ys) r 0)
+      (while (< r (1- (length ys)))
+        (setq c 0)
+        (while (< c (1- (length xs)))
+          (setq hits nil)
+          (foreach text texts
+            (setq box (MC:--ref-val text 'bounds) lo (car box) hi (cadr box)
+                  rot (MC:--ref-val text 'rotation) normal (MC:--ref-val text 'normal))
+            (if (and (MC:--ref-point-p lo) (MC:--ref-point-p hi)
+                     (numberp rot) (equal rot 0.0 0.000001)
+                     (equal normal '(0.0 0.0 1.0) 0.000001)
+                     (equal (caddr lo) plane 0.000001) (equal (caddr hi) plane 0.000001)
+                     (> (car lo) (+ (nth c xs) 0.000001))
+                     (< (car hi) (- (nth (1+ c) xs) 0.000001))
+                     (> (cadr lo) (+ (nth (1+ r) ys) 0.000001))
+                     (< (cadr hi) (- (nth r ys) 0.000001)))
+              (setq hits (cons text hits))))
+          (cond
+            ((null hits) (setq errors (cons (strcat "missing_cell " (itoa (1+ r)) "," (itoa (1+ c))) errors)))
+            ((> (length hits) 1) (setq errors (cons "overlapping_or_duplicate_text: multiple entities in cell" errors))))
+          (foreach text hits (setq used (cons text used)))
+          (setq cells (cons (list (cons 'row (1+ r)) (cons 'column (1+ c))
+                                  (cons 'texts hits) (cons 'raw_text (if (= (length hits) 1) (MC:--ref-val (car hits) 'raw_text)))
+                                  (cons 'bounds (list (nth c xs) (nth (1+ r) ys) (nth (1+ c) xs) (nth r ys)))) cells))
+          (setq c (1+ c)))
+        (setq r (1+ r)))
+      (foreach text texts
+        (if (not (member text used))
+          (setq errors (cons "uncertain_cell_association: boundary, external text, rotation or invalid bounds" errors))))))
+  (list (cons 'status (if errors "ambiguous" "candidate"))
+        (cons 'errors (reverse errors)) (cons 'cells (reverse cells))
+        (cons 'x_boundaries xs) (cons 'y_boundaries ys)
+        (cons 'source_entities entities) (cons 'verified nil))
+)
+
+;;; Owned child COM objects are registered immediately, then released in reverse
+;;; order even after inspection fails. Dynamic locals belong to --ref-inspect-doc.
+(defun MC:--ref-own (object)
+  (if (MC:--workspace-vla-p object)
+    (setq MC:--ref-owned (cons object MC:--ref-owned)))
+  object
+)
+
+(defun MC:--ref-data (value)
+  (if (eq (type value) 'VARIANT) (setq value (vlax-variant-value value)))
+  (if (eq (type value) 'SAFEARRAY) (setq value (vlax-safearray->list value)))
+  value
+)
+
+(defun MC:--ref-property (object property / result)
+  (setq result (vl-catch-all-apply 'vlax-get-property (list object property)))
+  (if (vl-catch-all-error-p result)
+    (progn
+      (setq MC:--ref-errors (cons (MC:--exception-message (strcat "property " (vl-symbol-name property)) result) MC:--ref-errors))
+      nil)
+    (MC:--ref-data result))
+)
+
+(defun MC:--ref-bounds (object / lo hi)
+  (vla-GetBoundingBox object 'lo 'hi)
+  (list (MC:--ref-data lo) (MC:--ref-data hi))
+)
+
+(defun MC:--ref-merged (object row column / top bottom left right merged)
+  (setq merged (vlax-invoke-method object 'IsMergedCell row column 'top 'bottom 'left 'right))
+  (list (cons 'merged (not (equal (MC:--ref-data merged) :vlax-false)))
+        (cons 'range (list top bottom left right)))
+)
+
+(defun MC:--ref-entity (object layout / kind out property pair bounds rows columns row column cells value merge)
+  (setq kind (MC:--ref-property object 'ObjectName)
+        out (list (cons 'type kind) (cons 'layout layout)
+                  (cons 'handle (MC:--ref-property object 'Handle))
+                  (cons 'layer (MC:--ref-property object 'Layer))))
+  (cond
+    ((equal kind "AcDbLine")
+     (setq out (append out (list (cons 'start (MC:--ref-property object 'StartPoint))
+                                 (cons 'end (MC:--ref-property object 'EndPoint))))))
+    ((member kind '("AcDbText" "AcDbMText"))
+     (foreach pair '((raw_text TextString) (insertion InsertionPoint) (rotation Rotation)
+                    (height Height) (normal Normal))
+       (setq out (cons (cons (car pair) (MC:--ref-property object (cadr pair))) out)))
+     (if (equal kind "AcDbText")
+       (setq out (append out (list (cons 'alignment (MC:--ref-property object 'Alignment))
+                                   (cons 'alignment_point (MC:--ref-property object 'TextAlignmentPoint)))))
+       (setq out (cons (cons 'attachment (MC:--ref-property object 'AttachmentPoint)) out)))
+     (setq bounds (vl-catch-all-apply 'MC:--ref-bounds (list object)))
+     (if (vl-catch-all-error-p bounds)
+       (setq MC:--ref-errors (cons (MC:--exception-message "text bounding box" bounds) MC:--ref-errors))
+       (setq out (cons (cons 'bounds bounds) out))))
+    ((equal kind "AcDbTable")
+     (setq rows (MC:--ref-property object 'Rows) columns (MC:--ref-property object 'Columns))
+     (setq out (append out (list (cons 'rows rows) (cons 'columns columns))))
+     (if (and (eq (type rows) 'INT) (eq (type columns) 'INT) (> rows 0) (> columns 0)
+              (<= (* rows columns) 10000))
+       (progn
+         (setq row 0)
+         (while (< row rows)
+           (setq column 0)
+           (while (< column columns)
+             (setq value (vl-catch-all-apply 'vlax-invoke-method (list object 'GetText row column))
+                   merge (vl-catch-all-apply 'MC:--ref-merged (list object row column)))
+             (if (vl-catch-all-error-p value)
+               (progn (setq MC:--ref-errors (cons (MC:--exception-message "table GetText" value) MC:--ref-errors))
+                      (setq value nil)))
+             (if (vl-catch-all-error-p merge)
+               (progn (setq MC:--ref-errors (cons (MC:--exception-message "table IsMergedCell" merge) MC:--ref-errors))
+                      (setq merge (list (cons 'merged 'unknown)))))
+             (setq cells (cons (append (list (cons 'row (1+ row)) (cons 'column (1+ column))
+                                              (cons 'raw_text (MC:--ref-data value))) merge) cells))
+             (setq column (1+ column)))
+           (setq row (1+ row)))
+         (setq out (cons (cons 'cells (reverse cells)) out)))
+       (setq MC:--ref-errors (cons "invalid_or_excessive_table_dimensions" MC:--ref-errors)))))
+  out
+)
+
+(defun MC:--ref-scan (doc / layouts count index layout block entity objects object-index name entities groups grid)
+  (setq layouts (MC:--ref-own (vla-get-Layouts doc))
+        count (vla-get-Count layouts) index 0)
+  (if (> count 100) (setq MC:--ref-errors (cons "layout_limit_exceeded" MC:--ref-errors)))
+  (while (and (< index count) (< index 100))
+    (setq layout (MC:--ref-own (vla-Item layouts index))
+          name (vla-get-Name layout)
+          block (MC:--ref-own (vla-get-Block layout))
+          objects (vla-get-Count block) object-index 0 entities nil)
+    (if (> objects 2000) (setq MC:--ref-errors (cons "entity_limit_exceeded" MC:--ref-errors)))
+    (while (and (< object-index objects) (< object-index 2000))
+      (setq entity (MC:--ref-own (vla-Item block object-index)))
+      (setq entities (cons (MC:--ref-entity entity name) entities))
+      (setq object-index (1+ object-index)))
+    (setq entities (reverse entities))
+    (setq grid (MC:--ref-grid entities))
+    (setq groups (cons (list (cons 'layout name) (cons 'entities entities) (cons 'reconstruction grid)) groups))
+    (setq index (1+ index)))
+  (reverse groups)
+)
+
+(defun MC:--ref-inspect-doc (doc name / MC:--ref-owned MC:--ref-errors groups released object result)
+  (setq groups (vl-catch-all-apply 'MC:--ref-scan (list doc)))
+  (foreach object MC:--ref-owned
+    (setq released (vl-catch-all-apply 'vlax-release-object (list object)))
+    (if (vl-catch-all-error-p released)
+      (setq MC:--ref-errors (cons (MC:--exception-message "inspection COM release" released) MC:--ref-errors))))
+  (if (vl-catch-all-error-p groups)
+    (progn
+      (setq MC:--ref-errors (cons (MC:--exception-message "drawing inspection" groups) MC:--ref-errors))
+      (setq groups nil)))
+  (setq result (MC:--dbx-result (if MC:--ref-errors "inspection_incomplete" "ok") nil))
+  (append (list (cons 'file name) (cons 'layouts groups)
+                (cons 'inspection_only T) (cons 'extraction_verified nil))
+          (MC:--assoc-set result 'errors (reverse MC:--ref-errors)))
+)
+
+(defun MC:--ref-cell (table row column / cell found)
+  (foreach cell (MC:--ref-val table 'cells)
+    (if (and (= row (MC:--ref-val cell 'row)) (= column (MC:--ref-val cell 'column)))
+      (setq found cell)))
+  found
+)
+
+(defun MC:--ref-map-table (table spec columns filename sid / errors header start end count mode kv field value
+                            number matches cell mapping row fields records designation prefix)
+  (setq count (MC:--ref-val table 'rows)
+        header (MC:--int-value (MC:--sect-val spec "header_row"))
+        start (MC:--int-value (MC:--sect-val spec "data_start_row"))
+        end (MC:--sect-val spec "data_end_row")
+        end (if (equal end "auto") count (MC:--int-value end))
+        mode (MC:--sect-val columns "column_mode"))
+  (if (not (and (member mode '("index" "header")) header start end
+                (> header 0) (< header start) (<= start end) (<= end count)))
+    (setq errors (list "schema_mismatch: invalid row range or column mode")))
+  (foreach kv (cdr (assoc 'kv columns))
+    (setq field (car kv) value (cadr kv) number nil matches nil)
+    (if (not (equal field "column_mode"))
+      (progn
+        (cond
+          ((equal mode "index") (setq number (MC:--int-value value)))
+          ((and header (equal mode "header"))
+           (foreach cell (MC:--ref-val table 'cells)
+             (if (and (= (MC:--ref-val cell 'row) header)
+                      (equal (MC:--ref-val cell 'raw_text) value))
+               (setq matches (cons (MC:--ref-val cell 'column) matches))))
+           (if (= (length matches) 1) (setq number (car matches)))))
+        (if (and number (> number 0) (<= number (MC:--ref-val table 'columns)))
+          (setq mapping (cons (cons field number) mapping))
+          (setq errors (cons (strcat "schema_mismatch: unresolved column " field) errors))))))
+  (if (null (assoc "designation" mapping))
+    (setq errors (cons "schema_mismatch: designation mapping missing" errors)))
+  (if (null errors)
+    (progn
+      (setq row start prefix (strcat "TEST-" (MC:--sect-val spec "side") "-"))
+      (while (<= row end)
+        (setq fields nil)
+        (foreach kv mapping
+          (setq cell (MC:--ref-cell table row (cdr kv)))
+          (if (or (null cell) (MC:--ref-val cell 'merged)
+                  (not (MC:--str-p (MC:--ref-val cell 'raw_text))))
+            (setq errors (cons "schema_mismatch: merged, unavailable or uncertain cell" errors)))
+          (setq fields (cons (cons (car kv) (MC:--ref-val cell 'raw_text)) fields)))
+        (setq designation (cdr (assoc "designation" fields)))
+        ;; Existing synthetic documentation permits TEST-EN/TEST-ASTM identities.
+        ;; Realistic material names remain in inspection, without a guessed class.
+        (if (not (and (MC:--str-p designation) (> (strlen designation) (strlen prefix))
+                      (equal (substr designation 1 (strlen prefix)) prefix)))
+          (setq errors (cons "schema_mismatch: designation differs from documented fictional TEST identities" errors)))
+        (setq records
+          (cons (list (cons 'fields (reverse fields)) (cons 'raw_designation designation)
+                      (cons 'file filename) (cons 'layout (MC:--ref-val table 'layout))
+                      (cons 'handle (MC:--ref-val table 'handle)) (cons 'row row)
+                      (cons 'column_mapping mapping) (cons 'source_set_id sid)
+                      (cons 'schema_side (MC:--sect-val spec "side"))
+                      (cons 'schema_material_class (MC:--sect-val spec "material_class"))
+                      (cons 'material_class nil) (cons 'material_class_verified nil)) records))
+        (setq row (1+ row)))))
+  (list (cons 'errors (reverse errors)) (cons 'records (if (null errors) (reverse records) nil)))
+)
+
+(defun MC:--ref-extract-data (inspection filename / root schema sid spec columns layouts group entity candidates
+                              index title cell match result errors)
+  (setq root (MC:--dbx-root)
+        schema (MC:--parse-config-core (strcat root "\\synthetic_reference_schema.txt")
+                  "synthetic" nil nil 'dbx-meta MC:*session*)
+        sid (cadr (assoc filename (MC:--dbx-files)))
+        spec (MC:--sect-find (cdr (assoc 'sections schema)) (strcat "reference_set:" sid))
+        columns (MC:--sect-find (cdr (assoc 'sections schema)) (strcat "columns:" sid)))
+  (if (not (equal (cdr (assoc 'status schema)) "ok"))
+    (setq errors (list "schema_unavailable")))
+  (foreach group (MC:--ref-val inspection 'layouts)
+    (setq index 0)
+    (if (member (MC:--sect-val spec "layout") (list "*" (MC:--ref-val group 'layout)))
+      (foreach entity (MC:--ref-val group 'entities)
+        (if (equal (MC:--ref-val entity 'type) "AcDbTable")
+          (progn
+            (setq index (1+ index) title "" match nil)
+            (foreach cell (MC:--ref-val entity 'cells)
+              (if (and (= (MC:--ref-val cell 'row) 1) (MC:--str-p (MC:--ref-val cell 'raw_text)))
+                (setq title (strcat title " " (MC:--ref-val cell 'raw_text)))))
+            (cond
+              ((equal (MC:--sect-val spec "table_select") "index")
+               (setq match (equal index (MC:--int-value (MC:--sect-val spec "table_index")))))
+              ((and (equal (MC:--sect-val spec "table_select") "title_contains")
+                    (MC:--sect-val spec "table_match") (/= (MC:--sect-val spec "table_match") ""))
+               (setq match (vl-string-search (MC:--sect-val spec "table_match") title))))
+            (if match (setq candidates (cons entity candidates))))))))
+  (if (/= (length candidates) 1)
+    (setq errors (cons "schema_mismatch: require exactly one selected native table; LINE/TEXT extraction requires an explicit schema extension" errors)))
+  (if (and (null errors) (equal (MC:--ref-val inspection 'status) "ok"))
+    (progn
+      (setq result (MC:--ref-map-table (car candidates) spec columns filename sid))
+      (setq errors (MC:--ref-val result 'errors)))
+    (setq errors (append errors (MC:--ref-val inspection 'errors))))
+  (append (list (cons 'inspection inspection)
+                (cons 'records (if (null errors) (MC:--ref-val result 'records)))
+                (cons 'extraction_verified (if (null errors) T nil)))
+          (MC:--assoc-set (MC:--dbx-result (if errors "schema_mismatch" "ok") nil) 'errors errors))
+)
+
+(defun MC:--ref-work (doc name task / inspection)
+  (setq inspection (MC:--ref-inspect-doc doc name))
+  (if (equal (MC:--ref-val inspection 'status) "ok")
+    (if (eq task 'extract) (MC:--ref-extract-data inspection name) inspection)
+    inspection)
+)
+
+(defun MC:reference-inspect (name / result)
+  (setq result (vl-catch-all-apply 'MC:--dbx-run-task (list name 'inspect)))
+  (if (vl-catch-all-error-p result)
+    (MC:--dbx-result "error" (MC:--exception-message "M07 inspection" result)) result)
+)
+
+(defun MC:reference-extract (name / result)
+  (setq result (vl-catch-all-apply 'MC:--dbx-run-task (list name 'extract)))
+  (if (vl-catch-all-error-p result)
+    (MC:--dbx-result "error" (MC:--exception-message "M07 extraction" result)) result)
+)
+
+;;; One native invocation opens each file once, captures inspection and attempts
+;;; configured extraction. A schema_mismatch is an actionable diagnostic.
+(defun MC:reference-self-test ( / spec result results errors)
+  (foreach spec (MC:--dbx-files)
+    (setq result (MC:reference-extract (car spec)))
+    (setq results (cons (cons (cons 'file (car spec)) result) results))
+    (if (not (equal (MC:--ref-val result 'status) "ok"))
+      (setq errors (cons (strcat (car spec) ": " (MC:--ref-val result 'status)) errors))))
+  (cons (cons 'tests (reverse results))
+        (MC:--assoc-set (MC:--dbx-result (if errors "diagnostic" "ok") nil) 'errors (reverse errors)))
 )
 
 (defun MC:objectdbx-self-test ( / item result cases failures)
