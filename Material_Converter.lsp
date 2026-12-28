@@ -2,10 +2,12 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.2 - Core skeleton and configuration infrastructure.
-;;;   M01 Project-root discovery and canonical path resolution
-;;;   M02 Strict configuration parser and raw configuration loading
+;;; STAGE 3.3 - M00-M04 foundation and semantic validation.
 ;;;   M00 Minimal session controller, session state and event buffer
+;;;   M01 Project-root discovery, path resolution and authorization gates
+;;;   M02 Strict configuration parser and raw configuration loading
+;;;   M03 Semantic configuration validation
+;;;   M04 Runtime settings validation and resolution
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -18,12 +20,19 @@
 ;;;     '#' starts a comment only as the first non-blank character of a line;
 ;;;     '#' inside a value is literal data; inline comments are NOT stripped.
 ;;;
+;;; STAGE 3.3 STATUS:
+;;;   Native synthetic validation testing is completed based on user-reported
+;;;   AutoCAD 2026 evidence. This source does not claim independent execution.
+;;;   Contract B remains synthetic-test-only; physical locality and confidential
+;;;   production authorization remain unresolved and false.
+;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   schema validation (M03), runtime settings resolution (M04),
 ;;;   manifest/integrity (M05), ObjectDBX loading (M06/M07), matching
 ;;;   (M08/M09), classification (M10), drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
+;;;   Confidential production reference processing and drawing conversion are
+;;;   unauthorized and remain disabled.
 ;;;
 ;;; LOADING CONTRACT (Stage 3.2 correction)
 ;;;   AutoLISP cannot reliably report the path of the file being loaded, and
@@ -2334,41 +2343,110 @@
 )
 )
 
-(defun MC:--bootstrap ( / rres root msg res folder fails)
+;;; Build an explicit initialization diagnostic for an unexpected exception.
+;;; The operation name is retained so callers do not lose the failure boundary.
+(defun MC:--exception-message (operation caught)
+  (strcat operation ": "
+          (if (vl-catch-all-error-p caught)
+            (vl-catch-all-error-message caught)
+            "unexpected exception"))
+)
+
+;;; Semantic exceptions are distinct from ordinary validation errors. Preserve
+;;; M02 raw readiness while exposing an explicit failed semantic result.
+(defun MC:--semantic-exception-result (message / res)
+  (setq res (MC:--validation-state "error"))
+  (setq res (MC:--assoc-set res 'm03_status "error"))
+  (setq res (MC:--assoc-set res 'errors (list message)))
+  (setq res (MC:--assoc-set res 'warnings nil))
+  (setq res (MC:--assoc-set res 'note "unexpected exception during semantic validation; operational authorization remains denied"))
+  res
+)
+
+;;; Return a structured failed session after an unexpected initialization
+;;; exception. Raw M02 readiness is evaluated independently and is not cleared
+;;; merely because a later operation failed. Authorization is always cleared.
+(defun MC:--failed-initialization (sess operation caught / msg rawok pol)
+  (setq msg (MC:--exception-message operation caught))
+  (setq rawok (and (MC:--session-alist-p sess)
+                   (MC:--required-config-ok-p sess)))
+  (setq sess (MC:--assoc-set sess 'status (if rawok "ok" "error")))
+  (setq sess (MC:--assoc-set sess 'init_outcome "failed"))
+  (setq sess (MC:--assoc-set sess 'init_reason msg))
+  (setq sess (MC:--assoc-set sess 'validation (MC:--semantic-exception-result msg)))
+  (setq pol (cdr (assoc 'path_policy sess)))
+  (if (null pol) (setq pol (MC:--path-policy-default)))
+  (setq pol (MC:--assoc-set pol 'physical_locality_verified nil))
+  (setq pol (MC:--assoc-set pol 'confidential_production_authorized nil))
+  (if (equal (cdr (assoc 'session_mode sess)) "SYNTHETIC_TEST")
+    (setq pol (MC:--assoc-set pol 'workspace_status "denied")))
+  (setq sess (MC:--assoc-set sess 'path_policy pol))
+  sess
+)
+
+(defun MC:--bootstrap ( / rres root msg res folder fails caught)
   (setq MC:*session* (MC:--new-session))
-  (setq rres (MC:--discover-root))
-  (setq root (car rres))
-  (setq msg (cdr rres))
-  (if (null root)
+  (setq caught (vl-catch-all-apply 'MC:--discover-root nil))
+  (if (vl-catch-all-error-p caught)
     (progn
-      (MC:--log-event "error" "M01"
-        (if (and msg (/= msg "")) msg "Project root could not be resolved.") nil))
+      (setq MC:*session* (MC:--failed-initialization MC:*session* "M01 root discovery" caught))
+      (MC:--log-event "error" "M01" (cdr (assoc 'init_reason MC:*session*)) nil))
     (progn
-      (setq MC:*session* (MC:--assoc-set MC:*session* 'root root))
-      (setq MC:*session* (MC:--assoc-set MC:*session* 'paths (MC:--build-paths root)))
-      (MC:--log-event "info" "M01" (strcat "Project root resolved: " root) nil)
-      (setq res (MC:--select-reference-folder
-                  (cdr (assoc 'reference_folder_default (cdr (assoc 'paths MC:*session*))))))
-      (if (null (car res))
+      (setq rres caught)
+      (setq root (car rres))
+      (setq msg (cdr rres))
+      (if (null root)
         (progn
-          (MC:--log-event "error" "M01" (cdr res) nil))
+          (MC:--log-event "error" "M01"
+            (if (and msg (/= msg "")) msg "Project root could not be resolved.") nil))
         (progn
-          (setq folder (car res))
-          (setq MC:*session* (MC:--assoc-set MC:*session* 'reference_folder folder))
-          (MC:--log-event "info" "M01" (strcat "Reference folder selected: " folder) nil)
-          (MC:--load-raw-config)
-          (setq fails (MC:--required-config-failures MC:*session*))
-          (if (and (null fails) (not (MC:--required-config-ok-p MC:*session*)))
-            (setq fails (list "Malformed M02 configuration payload.")))
-          (if fails
+          (setq caught (vl-catch-all-apply 'MC:--build-paths (list root)))
+          (if (vl-catch-all-error-p caught)
             (progn
-              (MC:--log-event "error" "M01"
-                (strcat "Required configuration invalid: " (MC:--join-strings fails "; ")) nil)
-              (setq MC:*session* (MC:--assoc-set MC:*session* 'status "error")))
+              (setq MC:*session* (MC:--failed-initialization MC:*session* "M01 path construction" caught))
+              (MC:--log-event "error" "M01" (cdr (assoc 'init_reason MC:*session*)) nil))
             (progn
-              ;; Raw readiness is independent of the subsequent semantic result.
-              (setq MC:*session* (MC:--assoc-set MC:*session* 'status "ok"))
-              (MC:--validate-session-config MC:*session*)))))))
+              (setq MC:*session* (MC:--assoc-set MC:*session* 'root root))
+              (setq MC:*session* (MC:--assoc-set MC:*session* 'paths caught))
+              (MC:--log-event "info" "M01" (strcat "Project root resolved: " root) nil)
+              (setq caught (vl-catch-all-apply 'MC:--select-reference-folder
+                              (list (cdr (assoc 'reference_folder_default (cdr (assoc 'paths MC:*session*)))))))
+              (if (vl-catch-all-error-p caught)
+                (progn
+                  (setq MC:*session* (MC:--failed-initialization MC:*session* "M01 reference-folder selection" caught))
+                  (MC:--log-event "error" "M01" (cdr (assoc 'init_reason MC:*session*)) nil))
+                (progn
+                  (setq res caught)
+                  (if (null (car res))
+                    (progn
+                      ;; Cancellation remains a normal, non-exceptional result.
+                      (MC:--log-event "error" "M01" (cdr res) nil))
+                    (progn
+                      (setq folder (car res))
+                      (setq MC:*session* (MC:--assoc-set MC:*session* 'reference_folder folder))
+                      (MC:--log-event "info" "M01" (strcat "Reference folder selected: " folder) nil)
+                      (setq caught (vl-catch-all-apply 'MC:--load-raw-config nil))
+                      (if (vl-catch-all-error-p caught)
+                        (progn
+                          (setq MC:*session* (MC:--failed-initialization MC:*session* "M02 raw configuration loading" caught))
+                          (MC:--log-event "error" "M02" (cdr (assoc 'init_reason MC:*session*)) nil))
+                        (progn
+                          (setq fails (MC:--required-config-failures MC:*session*))
+                          (if (and (null fails) (not (MC:--required-config-ok-p MC:*session*)))
+                            (setq fails (list "Malformed M02 configuration payload.")))
+                          (if fails
+                            (progn
+                              (MC:--log-event "error" "M01"
+                                (strcat "Required configuration invalid: " (MC:--join-strings fails "; ")) nil)
+                              (setq MC:*session* (MC:--assoc-set MC:*session* 'status "error")))
+                            (progn
+                              ;; Raw readiness is independent of semantic validation.
+                              (setq MC:*session* (MC:--assoc-set MC:*session* 'status "ok"))
+                              (setq caught (vl-catch-all-apply 'MC:--validate-session-config (list MC:*session*)))
+                              (if (vl-catch-all-error-p caught)
+                                (progn
+                                  (setq MC:*session* (MC:--failed-initialization MC:*session* "M03/M04 semantic validation" caught))
+                                   (MC:--log-event "error" "M03" (cdr (assoc 'init_reason MC:*session*)) nil)))))))))))))))))
   MC:*session*
 )
 
@@ -2409,31 +2487,66 @@
 ;;; initialization (no MC:session / production bootstrap, no HKLM).
 ;;; Returns T on success, nil on failure/cancellation. Failure diagnostics are
 ;;; stored in the fresh blocked session's path_policy reason field.
-(defun MC:enter-synthetic-test-mode (workspace / root cand wnorm refdir fixdir msg val rawok spec e r1 r2)
+(defun MC:enter-synthetic-test-mode (workspace / root cand wnorm refdir fixdir msg val rawok spec e r1 r2 caught)
   (setq MC:*session* (MC:--synthetic-blocked-session))
   (setq msg nil)
-  (setq root (MC:--explicit-root-lexical))
+  (setq caught (vl-catch-all-apply 'MC:--explicit-root-lexical nil))
+  (if (vl-catch-all-error-p caught)
+    (setq msg (MC:--exception-message "M01 synthetic root discovery" caught))
+    (setq root caught))
   (setq cand (MC:--new-session))
   (if (null root)
-    (setq msg "Project root not set by explicit loading contract (*MC:load-path* or *MC:project-root*)")
+    (if msg msg
+      (setq msg "Project root not set by explicit loading contract (*MC:load-path* or *MC:project-root*)"))
     (progn
-      (setq wnorm (MC:--workspace-lexical-check workspace))
+      (setq caught (vl-catch-all-apply 'MC:--workspace-lexical-check (list workspace)))
+      (if (vl-catch-all-error-p caught)
+        (setq msg (MC:--exception-message "M01 synthetic workspace lexical check" caught))
+        (setq wnorm caught))
       (if (null wnorm)
-        (setq msg "Workspace path is lexically invalid: absolute drive path required; traversal, wildcards, ADS, device/reserved names rejected")
+        (if msg msg
+          (setq msg "Workspace path is lexically invalid: absolute drive path required; traversal, wildcards, ADS, device/reserved names rejected"))
         (progn
-          (setq cand (MC:--assoc-set cand 'root (MC:--dir-with-sep root)))
-          (setq cand (MC:--assoc-set cand 'paths (MC:--build-paths (MC:--dir-with-sep root))))
-          (if (not (equal wnorm (MC:--path-norm (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))))))
-            (setq msg "Workspace must be the exact Tests\\Synthetic_Data folder of this project")
-            (if (not (MC:--workspace-path-check cand workspace 'workspace-root))
-              (setq msg "Workspace failed Contract B validation: fixed drive required; reparse/alias entries and COM failures reject")
-              (progn
-                (setq refdir (strcat (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))) "Synthetic_Reference_DWGs\\"))
-                (setq fixdir (strcat (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))) "Validation_Fixtures\\"))
-                (if (or (not (MC:--workspace-path-check cand refdir 'reference-dir))
-                        (not (MC:--workspace-path-check cand fixdir 'validation-dir)))
-                  (setq msg "Synthetic reference folder or Validation_Fixtures directory failed Contract B validation")
+          (setq caught (vl-catch-all-apply 'MC:--dir-with-sep (list root)))
+          (if (vl-catch-all-error-p caught)
+            (setq msg (MC:--exception-message "M01 synthetic root path normalization" caught))
+            (progn
+              (setq cand (MC:--assoc-set cand 'root caught))
+              (setq caught (vl-catch-all-apply 'MC:--build-paths (list caught)))
+              (if (vl-catch-all-error-p caught)
+                (setq msg (MC:--exception-message "M01 synthetic path construction" caught))
+                (setq cand (MC:--assoc-set cand 'paths caught)))))
+          (if (null msg)
+            (progn
+              (setq caught
+                (vl-catch-all-apply 'MC:--path-norm
+                  (list (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))))))
+              (if (vl-catch-all-error-p caught)
+                (setq msg (MC:--exception-message "M01 synthetic workspace path normalization" caught))
+                (if (not (equal wnorm caught))
+                  (setq msg "Workspace must be the exact Tests\\Synthetic_Data folder of this project")
                   (progn
+              (setq caught (vl-catch-all-apply 'MC:--workspace-path-check (list cand workspace 'workspace-root)))
+              (if (vl-catch-all-error-p caught)
+                (setq msg (MC:--exception-message "M01 Contract B workspace check" caught))
+                (if (not caught)
+                  (setq msg "Workspace failed Contract B validation: fixed drive required; reparse/alias entries and COM failures reject")
+                  (progn
+                    (setq refdir (strcat (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))) "Synthetic_Reference_DWGs\\"))
+                    (setq fixdir (strcat (cdr (assoc 'synthetic_data (cdr (assoc 'paths cand)))) "Validation_Fixtures\\"))
+                    (setq caught (vl-catch-all-apply 'MC:--workspace-path-check (list cand refdir 'reference-dir)))
+                    (if (vl-catch-all-error-p caught)
+                      (setq msg (MC:--exception-message "M01 Contract B synthetic reference check" caught))
+                      (if (not caught)
+                        (setq msg "Synthetic reference folder or Validation_Fixtures directory failed Contract B validation")
+                        (progn
+                          (setq caught (vl-catch-all-apply 'MC:--workspace-path-check (list cand fixdir 'validation-dir)))
+                          (if (vl-catch-all-error-p caught)
+                            (setq msg (MC:--exception-message "M01 Contract B validation-fixture check" caught))
+                            (if (not caught)
+                              (setq msg "Synthetic reference folder or Validation_Fixtures directory failed Contract B validation"))))))))))))
+          (if (null msg)
+            (progn
                     (setq cand (MC:--assoc-set cand 'session_mode "SYNTHETIC_TEST"))
                     (setq cand (MC:--assoc-set cand 'path_policy
                       (list (cons 'mode "SYNTHETIC_TEST")
@@ -2453,15 +2566,15 @@
                         (setq rawok nil))
                       (progn
                         (setq cand r1)
+                        ;; Capture M02 readiness before semantic validation.
+                        (setq rawok (MC:--required-config-ok-p cand))
                         (setq r2 (vl-catch-all-apply 'MC:--validate-configs (list cand)))
                         (if (vl-catch-all-error-p r2)
                           (progn
-                            (setq msg (strcat "Initialization error during validation: " (vl-catch-all-error-message r2)))
-                            (setq val nil)
-                            (setq rawok nil))
+                            (setq msg (MC:--exception-message "M03/M04 synthetic semantic validation" r2))
+                            (setq val (MC:--semantic-exception-result msg)))
                           (progn
-                            (setq val r2)
-                            (setq rawok (MC:--required-config-ok-p cand))))))
+                            (setq val r2)))))
                     (setq cand (MC:--assoc-set cand 'validation val))
                     (setq cand (MC:--assoc-set cand 'status (if rawok "ok" "error")))
                     (setq cand (MC:--assoc-set cand 'synthetic_provenance
@@ -2474,7 +2587,7 @@
                     (if (and (null msg) (not (and rawok (equal (cdr (assoc 'status val)) "ok"))))
                       (setq msg (if (not rawok)
                                   "Synthetic validation fixtures failed M02 raw parsing"
-                                  "Synthetic validation fixtures failed semantic validation"))))))))))))
+                                  "Synthetic validation fixtures failed semantic validation")))))))))))
   (if (null msg)
     (progn
       (setq cand (MC:--assoc-set cand 'init_outcome "ok"))
@@ -2512,7 +2625,6 @@
           (MC:--log-event "warning" "M02" (strcat (cadr spec) ": " e) (car spec))))
       nil))
 )
-
 ;;; M03 semantic validation results and report (stored separately from M02).
 (defun MC:validation-result ( / sess)
   (setq sess (MC:session))
@@ -2688,7 +2800,7 @@
                               (cdr (assoc 'root sess))
                               "<not resolved>"))
                     lines))
-  (setq lines (cons (strcat "Session status : "
+  (setq lines (cons (strcat "Raw session status : "
                             (if (cdr (assoc 'status sess)) (cdr (assoc 'status sess)) "unknown"))
                     lines))
   (setq lines (cons (strcat "Reference folder : "
