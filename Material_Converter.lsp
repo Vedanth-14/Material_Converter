@@ -10,7 +10,7 @@
 ;;;   M04 Runtime settings validation and resolution
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
-;;;   M07-R2-R1 Reviewed open-border topology and synthetic diagnostics
+;;;   M07-R2-R2 Tolerance-aware region clipping and open-border diagnostics
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -2723,8 +2723,17 @@
   (list (caar box) (cadar box) (car (cadr box)) (cadr (cadr box)))
 )
 
-;;; Liang-Barsky interval clipping. A zero-sized intersection is a touch.
-(defun MC:--grid-clip (a b region / low high delta index p q first second valid)
+;;; Snap only working XY coordinates to the reviewed perimeter; preserve WCS Z.
+(defun MC:--grid-clip-point (point region tolerance / x y)
+  (setq x (MC:--grid-snap (car point) (list (car region) (nth 2 region)) tolerance)
+        y (MC:--grid-snap (cadr point) (list (cadr region) (nth 3 region)) tolerance))
+  (list (if x x (car point)) (if y y (cadr point)) (caddr point))
+)
+
+;;; Strict Liang-Barsky intersection after snapping. A point supplies no coverage.
+(defun MC:--grid-clip (a b region tolerance / low high delta index p first second valid)
+  (setq a (MC:--grid-clip-point a region tolerance)
+        b (MC:--grid-clip-point b region tolerance))
   (setq low 0.0 high 1.0 index 0 valid T)
   (repeat 2
     (setq p (nth index a) delta (* 1.0 (- (nth index b) p)))
@@ -2800,7 +2809,7 @@
            (cond
              ((not (and (MC:--ref-point-p a) (MC:--ref-point-p b)))
               (setq errors (cons "uncertain_line_placement" errors)))
-             ((null (setq clipped (MC:--grid-clip a b region))) (setq ignored (cons e ignored)))
+             ((null (setq clipped (MC:--grid-clip a b region tolerance))) (setq ignored (cons e ignored)))
              (T
               (setq selected (cons e selected))
               (cond
@@ -2821,8 +2830,8 @@
                    (setq warnings (cons "line_clipped_at_region" warnings)))
                  (setq plane (if plane plane (caddr a))
                        axis (if (<= (abs (- (car a) (car b))) tolerance) 'v 'h)
-                       fixed (if (eq axis 'v) (/ (+ (car a) (car b)) 2.0) (/ (+ (cadr a) (cadr b)) 2.0))
                        a (car clipped) b (cadr clipped)
+                       fixed (if (eq axis 'v) (/ (+ (car a) (car b)) 2.0) (/ (+ (cadr a) (cadr b)) 2.0))
                        low (if (eq axis 'v) (min (cadr a) (cadr b)) (min (car a) (car b)))
                        high (if (eq axis 'v) (max (cadr a) (cadr b)) (max (car a) (car b))))
                  (setq segments (cons (list axis fixed low high (list (MC:--ref-val e 'handle))) segments))
@@ -5067,7 +5076,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M07-R2-R1 synthetic reference inspection")
+                            " - Stage 3.4 M07-R2-R2 synthetic reference inspection")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5183,5 +5192,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M07-R2-R1 synthetic reference inspection) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M07-R2-R2 synthetic reference inspection) loaded. Command: MC")
 (princ)
