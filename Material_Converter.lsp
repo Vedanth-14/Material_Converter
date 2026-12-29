@@ -10,7 +10,7 @@
 ;;;   M04 Runtime settings validation and resolution
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
-;;;   M07-R4 Merged ITEM headers and source-cell observations
+;;;   M07-R5-R1 Merged ITEM headers and source-cell observations
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -3293,7 +3293,7 @@
 (defun MC:--grid-config (schema sid / sections spec columns headers region tolerance spans text part span
                         errors row-start row-end header policy designation-policy merge-policy mapping kv field
                         numbers labels used n group-count count index group cols seen span-key perimeter title-policy
-                        blank-policy group-policy multiple-policy)
+                        blank-policy group-policy multiple-policy continuation)
   (setq sections (cdr (assoc 'sections schema))
         spec (MC:--sect-find sections (strcat "reference_set:" sid))
         columns (MC:--sect-find sections (strcat "columns:" sid))
@@ -3311,7 +3311,7 @@
                                "grid_region" "grid_tolerance" "grid_merges" "grid_text_policy"
                                "grid_designation_policy" "grid_merge_policy" "grid_perimeter"
                                "grid_title_row" "grid_blank_rows" "grid_empty_groups"
-                               "grid_multiple_material")))
+                               "grid_multiple_material" "grid_parent_continuation")))
       (setq errors (cons (strcat "unknown_or_native_grid_key: " (car kv)) errors))))
   (setq text (MC:--sect-val spec "layout"))
   (if (not (and (MC:--str-p text) (/= (MC:--trim text) "")
@@ -3399,6 +3399,12 @@
         (if (and seen (<= (apply 'min cols) seen))
           (setq errors (cons "overlapping_or_unordered_column_groups" errors)))
         (setq seen (apply 'max cols) index (1+ index)))))
+  (setq text (MC:--sect-val spec "grid_parent_continuation"))
+  (if text
+    (progn
+      (setq continuation (MC:--grid-number-list text T))
+      (if (/= (length continuation) 6)
+        (setq errors (cons "invalid_parent_continuation_declaration" errors)))))
   (list (cons 'errors (reverse errors)) (cons 'region region) (cons 'tolerance tolerance)
         (cons 'layout (MC:--sect-val spec "layout")) (cons 'spans (reverse spans))
         (cons 'text_policy policy) (cons 'merge_policy merge-policy) (cons 'designation_policy designation-policy)
@@ -3407,7 +3413,7 @@
         (cons 'multiple_policy multiple-policy)
         (cons 'header header) (cons 'data_start row-start) (cons 'data_end row-end)
         (cons 'mapping (reverse mapping)) (cons 'headers (MC:--ref-val headers 'kv))
-        (cons 'group_count group-count) (cons 'source_set_id sid)
+        (cons 'group_count group-count) (cons 'source_set_id sid) (cons 'continuation continuation)
         (cons 'schema_side (MC:--sect-val spec "side")) (cons 'schema_material_class (MC:--sect-val spec "material_class")))
 )
 
@@ -3444,9 +3450,104 @@
   empty
 )
 
+(defun MC:--grid-component-context (items material first last start end / item span ms populated left right ls rs
+                                     reason category path kind sequential cursor)
+  (setq ms (MC:--ref-val material 'span) category "ambiguous_component_hierarchy"
+        cursor (car ms) sequential T)
+  (foreach item items
+    (setq span (MC:--ref-val item 'span))
+    (if (or (< (cadr span) first) (> (nth 3 span) last)
+            (< (car span) start) (> (nth 2 span) end))
+      (setq reason "ITEM extends outside the mapped group or data rows"
+            category "item_span_crosses_record_range"))
+    (if (MC:--ref-val item 'raw_text)
+      (progn
+        (setq populated (cons item populated))
+        (if (not (and (= (cadr span) first) (= (nth 3 span) last)
+                      (= (car span) cursor) (<= (nth 2 span) (nth 2 ms))))
+          (setq sequential nil))
+        (setq cursor (1+ (nth 2 span))))))
+  (setq populated (reverse populated) left (car populated) right (cadr populated)
+        ls (MC:--ref-val left 'span) rs (MC:--ref-val right 'span))
+  (cond
+    (reason nil)
+    ((null left) nil)
+    ((and right sequential (= cursor (1+ (nth 2 ms))))
+     (setq kind "row_local_observations"))
+    ((or (> (car ls) (car ms)) (< (nth 2 ls) (nth 2 ms)))
+     (setq category "item_span_crosses_record_range" reason "ITEM only partially covers the material rows"))
+    ((/= (cadr ls) first)
+     (setq reason "Populated subcomponent has no enclosing ITEM at the group anchor"))
+    ((null right)
+     (setq kind (if (or (< (car ls) (car ms)) (> (nth 2 ls) (nth 2 ms)))
+                  "shared_standalone" "standalone")
+           path (list (MC:--ref-val left 'raw_text))))
+    ((or (cddr populated) (/= (cadr rs) (1+ (nth 3 ls))))
+     (setq reason "Competing or nonadjacent populated ITEM cells"))
+    ((or (< (car rs) (car ls)) (> (nth 2 rs) (nth 2 ls))
+         (> (car rs) (car ms)) (< (nth 2 rs) (nth 2 ms)))
+     (setq reason "Child rows must enclose the material and lie within the parent rows"))
+    (T (setq kind (if (or (< (car rs) (car ms)) (> (nth 2 rs) (nth 2 ms)))
+                    "shared_child" "parent_child")
+             path (list (MC:--ref-val left 'raw_text) (MC:--ref-val right 'raw_text)))))
+  (list (cons 'reason reason) (cons 'category category) (cons 'kind kind) (cons 'path path)
+        (cons 'parent (if (member kind '("parent_child" "shared_child")) left))
+        (cons 'child (if (member kind '("parent_child" "shared_child")) right))
+        (cons 'standalone (if (= (length populated) 1) left))))
+ 
+(defun MC:--grid-continuation (decl grid config start end / group span stop first last cells source row col cell
+                                child material material-col reason)
+  ;; One declaration belongs to the selected reference_set and its configured layout.
+  (setq group (car decl) span (list (nth 1 decl) (nth 2 decl) (nth 3 decl) (nth 4 decl))
+        stop (nth 5 decl) cells (MC:--ref-val grid 'cells)
+        first (nth (1- group) (cdr (assoc "extra_item" (MC:--ref-val config 'mapping))))
+        material-col (nth (1- group) (cdr (assoc "designation" (MC:--ref-val config 'mapping)))))
+  (cond
+    ((not (and (MC:--ref-val config 'source_set_id)
+               (equal (MC:--ref-val grid 'layout) (MC:--ref-val config 'layout))))
+     (setq reason "continuation_reference_set_or_layout_mismatch"))
+    ((not (and first material-col (= first (cadr span))))
+     (setq reason "continuation_group_anchor_mismatch"))
+    ((not (and (<= start (car span)) (<= (car span) (nth 2 span))
+               (< (nth 2 span) stop) (<= stop end)))
+     (setq reason "invalid_continuation_row_coverage"))
+    (T
+      (setq last (MC:--grid-field-end cells (MC:--ref-val config 'header) "extra_item" first)
+            source (MC:--grid-cell-at cells (car span) first))
+      (if (not (and (equal (MC:--ref-val source 'span) span) (MC:--ref-val source 'raw_text)
+                    (< (nth 3 span) last)))
+        (setq reason "invalid_continuation_physical_parent"))
+      (setq row (car span))
+      (while (and (null reason) (<= row stop))
+        (setq child (MC:--grid-cell-at cells row (1+ (nth 3 span)))
+              material (MC:--grid-cell-at cells row material-col))
+        (if (not (and (equal (MC:--ref-val child 'span) (list row (1+ (nth 3 span)) row last))
+                      (MC:--ref-val child 'raw_text)
+                      (equal (MC:--ref-val material 'span) (list row material-col row material-col))
+                      (MC:--ref-val material 'raw_text)))
+          (setq reason "continuation_requires_distinct_child_and_material_per_row"))
+        (if (> row (nth 2 span))
+          (progn
+            (setq col first)
+            (while (and (null reason) (<= col (nth 3 span)))
+              (setq cell (MC:--grid-cell-at cells row col))
+              (if (not (and cell (null (MC:--ref-val cell 'texts))
+                            (> (MC:--ref-val cell 'row) (nth 2 span))
+                            (<= (MC:--ref-val cell 'row_end) stop)
+                            (>= (MC:--ref-val cell 'column) first)
+                            (<= (MC:--ref-val cell 'column_end) (nth 3 span))))
+                (setq reason "competing_or_unresolved_continuation_parent"))
+              (setq col (1+ col)))))
+        (setq row (1+ row)))))
+  (list (cons 'reason reason) (cons 'source_set_id (MC:--ref-val config 'source_set_id))
+        (cons 'layout (MC:--ref-val config 'layout)) (cons 'group group) (cons 'physical_span span)
+        (cons 'logical_rows (list (car span) stop)) (cons 'raw_text (MC:--ref-val source 'raw_text))
+        (cons 'raw_fragments (MC:--ref-val source 'raw_fragments))
+        (cons 'handles (mapcar '(lambda (x) (MC:--ref-val x 'handle)) (MC:--ref-val source 'texts)))))
+
 (defun MC:--grid-records (grid config filename / cells mapping count end start header errors warnings kv cols column cell expected
                            r group material designation prefix records observations values rr seen other
-                           fields key entry row-end material-col group-columns col last-col anchor mapped parent child children ambiguous item span)
+                           fields key entry row-end material-col group-columns col last-col anchor mapped parent child standalone items context details approved logical item)
   (setq cells (MC:--ref-val grid 'cells) mapping (MC:--ref-val config 'mapping)
         count (MC:--ref-val config 'group_count) header (MC:--ref-val config 'header)
         start (MC:--ref-val config 'data_start) end (MC:--ref-val config 'data_end)
@@ -3480,6 +3581,12 @@
             (foreach col (cdr mapped)
               (if (and (> col column) (<= col last-col))
                 (setq errors (cons "item_header_overlaps_mapped_column" errors)))))))
+      (if (and (null errors) (MC:--ref-val config 'continuation))
+        (progn
+          (setq approved (MC:--grid-continuation (MC:--ref-val config 'continuation) grid config start end))
+          (if (MC:--ref-val approved 'reason)
+            (setq errors (cons (MC:--ref-val approved 'reason) errors)
+                  details (list (cons (cons 'file filename) approved))))))
       (if (null errors)
         (progn
           (setq r start prefix (strcat "TEST-" (MC:--ref-val config 'schema_side) "-"))
@@ -3507,7 +3614,7 @@
                       (not (and (> (strlen designation) (strlen prefix)) (equal (substr designation 1 (strlen prefix)) prefix))))
                  (setq errors (cons "schema_mismatch_fictional_designation" errors)))
                 ((= r (MC:--ref-val material 'row))
-                 (setq observations nil parent nil child nil children nil ambiguous nil)
+                 (setq observations nil)
                  (foreach kv mapping
                    (setq anchor (nth group (cdr kv)) last-col (MC:--grid-field-end cells header (car kv) anchor)
                          values nil seen nil rr r)
@@ -3515,17 +3622,6 @@
                      (setq column anchor)
                      (while (<= column last-col)
                        (setq cell (MC:--grid-cell-at cells rr column))
-                       (if (and cell (equal (car kv) "extra_item")
-                                (or (< (MC:--ref-val cell 'column) anchor) (> (MC:--ref-val cell 'column_end) last-col)
-                                    (and (or (< (MC:--ref-val cell 'row) r)
-                                             (> (MC:--ref-val cell 'row_end) (MC:--ref-val material 'row_end)))
-                                         (not (and (= (MC:--ref-val cell 'column) anchor)
-                                                   (< (MC:--ref-val cell 'column_end) last-col)
-                                                   (MC:--ref-val cell 'merge_approved)
-                                                   (member (MC:--ref-val cell 'span) (MC:--ref-val config 'spans))
-                                                   (<= start (MC:--ref-val cell 'row)) (<= (MC:--ref-val cell 'row) r)
-                                                   (<= (MC:--ref-val material 'row_end) (MC:--ref-val cell 'row_end)) (<= (MC:--ref-val cell 'row_end) end))))))
-                         (setq errors (cons "item_span_crosses_record_range" errors)))
                      (if (null cell) (setq errors (cons "unresolved_mapped_cell" errors))
                        (progn
                          (if (and (not (equal (car kv) "designation"))
@@ -3546,28 +3642,40 @@
                    (if (and (/= other material-col) (<= (MC:--ref-val material 'column) other)
                             (>= (MC:--ref-val material 'column_end) other))
                      (setq errors (cons "merged_material_crosses_repeated_groups" errors))))
-                 (foreach item (cdr (assoc "extra_item" observations))
-                   (setq span (MC:--ref-val item 'span))
-                   (cond
-                     ((or (< (car span) r) (> (nth 2 span) (MC:--ref-val material 'row_end)))
-                      (if (or parent (/= (length (MC:--ref-val item 'raw_fragments)) 1))
-                        (setq ambiguous T))
-                      (setq parent item))
-                     ((MC:--ref-val item 'raw_text) (setq children (cons item children)))))
-                 (if (and (= (length children) 1)
-                          (= (length (MC:--ref-val (car children) 'raw_fragments)) 1))
-                   (setq child (car children)))
-                 (if (and parent
-                          (or ambiguous (null child)
-                              (<= (cadr (MC:--ref-val child 'span)) (nth 3 (MC:--ref-val parent 'span)))
-                              (/= (car (MC:--ref-val child 'span)) r)
-                              (/= (nth 2 (MC:--ref-val child 'span)) (MC:--ref-val material 'row_end))))
-                   (setq errors (cons "ambiguous_component_hierarchy" errors)))
+                 (setq items (cdr (assoc "extra_item" observations))
+                       anchor (nth group (cdr (assoc "extra_item" mapping)))
+                       context (if anchor (MC:--grid-component-context items material anchor
+                                 (MC:--grid-field-end cells header "extra_item" anchor) start end))
+                       parent (MC:--ref-val context 'parent) child (MC:--ref-val context 'child)
+                       standalone (MC:--ref-val context 'standalone))
+                 (setq logical (if (and approved (= (1+ group) (MC:--ref-val approved 'group))
+                                        (<= (car (MC:--ref-val approved 'logical_rows)) r)
+                                        (<= r (cadr (MC:--ref-val approved 'logical_rows)))) approved))
+                 (if logical
+                   (progn
+                     (setq parent logical child nil standalone nil)
+                     (foreach item items
+                       (if (= (cadr (MC:--ref-val item 'span)) (1+ (nth 3 (MC:--ref-val logical 'physical_span))))
+                         (setq child item)))
+                     (setq context (list (cons 'kind "parent_child")
+                                         (cons 'path (list (MC:--ref-val parent 'raw_text)
+                                                           (MC:--ref-val child 'raw_text)))))))
+                 (if (MC:--ref-val context 'reason)
+                   (progn
+                     (setq errors (cons (MC:--ref-val context 'category) errors))
+                     (setq details (cons (list (cons 'category (car errors)) (cons 'reason (MC:--ref-val context 'reason))
+                       (cons 'file filename) (cons 'layout (MC:--ref-val config 'layout)) (cons 'group (1+ group))
+                       (cons 'material_row r) (cons 'material_span (MC:--ref-val material 'span))
+                       (cons 'material_fragments (MC:--ref-val material 'raw_fragments))
+                       (cons 'material_handles (MC:--ref-val (car (cdr (assoc "designation" observations))) 'handles))
+                       (cons 'items (mapcar '(lambda (x) (list (assoc 'span x) (assoc 'raw_fragments x)
+                                                              (assoc 'handles x))) items))) details))))
                  (setq records (cons (list (cons 'parent_component (MC:--ref-val parent 'raw_text))
                                            (cons 'child_component (MC:--ref-val child 'raw_text))
-                                           (cons 'component_path (cond (parent (list (MC:--ref-val parent 'raw_text)
-                                                                                    (MC:--ref-val child 'raw_text)))
-                                                                       (child (list (MC:--ref-val child 'raw_text)))))
+                                           (cons 'standalone_source_handles (MC:--ref-val standalone 'handles))
+                                           (cons 'logical_parent_continuation logical)
+                                           (cons 'component_kind (MC:--ref-val context 'kind))
+                                           (cons 'component_path (MC:--ref-val context 'path))
                                            (cons 'parent_source_handles (MC:--ref-val parent 'handles))
                                            (cons 'child_source_handles (MC:--ref-val child 'handles))
                                            (cons 'material_source_handles
@@ -3587,7 +3695,7 @@
                                            (cons 'verified nil)) records))))
               (setq group (1+ group)))
             (setq r (1+ r)))))))
-  (list (cons 'candidate_records (if errors nil (reverse records)))
+  (list (cons 'hierarchy_diagnostics (reverse details)) (cons 'candidate_records (if errors nil (reverse records)))
         (cons 'errors (reverse errors)) (cons 'verified nil))
 )
 
@@ -3855,6 +3963,7 @@
              (setq errors (MC:--ref-val mapped 'errors))))))
      (append (list (cons 'inspection inspection) (cons 'grid_configuration config)
                    (cons 'reconstruction grid)
+                   (cons 'hierarchy_diagnostics (MC:--ref-val mapped 'hierarchy_diagnostics))
                    (cons 'candidate_records (if errors nil (MC:--ref-val mapped 'candidate_records)))
                    (cons 'extraction_verified nil))
              (MC:--assoc-set (MC:--dbx-result (if errors "schema_mismatch" "candidate") nil)
@@ -3925,6 +4034,7 @@
                   (cons 'objectdbx_available (MC:--ref-val item 'objectdbx_available))
                   (cons 'layouts (reverse layouts))
                   (cons 'extraction_status (MC:--ref-val item 'status))
+                  (cons 'hierarchy_diagnostics (MC:--ref-val item 'hierarchy_diagnostics))
                   (cons 'candidate_record_count (length (MC:--ref-val item 'candidate_records)))
                   (cons 'error_counts (MC:--ref-error-counts (MC:--ref-val item 'errors)))
                   (cons 'extraction_verified (MC:--ref-val item 'extraction_verified))
@@ -5150,7 +5260,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M07-R4 synthetic reference inspection")
+                            " - Stage 3.4 M07-R5-R1 synthetic reference inspection")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5266,5 +5376,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M07-R4 synthetic reference inspection) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M07-R5-R1 synthetic reference inspection) loaded. Command: MC")
 (princ)

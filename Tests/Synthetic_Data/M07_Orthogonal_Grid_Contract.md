@@ -150,17 +150,44 @@ Only `extra_item` may map a merged header. Declare its exact horizontal span in
 span must occupy only the header row and contain no other mapped column.
 Every ITEM subcell in that width and the anchored material's row range
 contributes once, including its span, raw fragments, handles and text entities.
-A declared vertical ITEM merge may span several material records if it starts
-at the group's ITEM anchor, leaves child columns to its right, stays inside
-the data range and contains the complete material record row range. Each
-such record requires one populated child cell to its right with matching
-rows. Parent and child must each supply a single raw fragment. Crossings,
-missing children and competing child identities block extraction.
+A populated ITEM at the group anchor can stand alone or cover several material
+records. Each material anchor emits once. If an adjacent populated ITEM lies
+to its right, the left cell supplies parent context and the right cell supplies
+the child. The child's row span must contain the material rows and fit inside
+the parent's rows. Either identity can therefore be shared. Merge declarations
+still apply. A populated child to the right of an empty anchor produces an
+incomplete-hierarchy diagnostic. No association crosses a physical row boundary
+by carrying a previous label forward.
+
+An operator may explicitly declare one logical parent continuation per synthetic
+orthogonal-grid reference set. The optional `grid_parent_continuation` value is
+six comma-separated, 1-based integers: group, physical top row, left column,
+physical bottom row, right column, logical bottom row. Coverage starts at the
+physical top row. The reference-set section selects the source and its configured
+layout. For the confirmed Model-layout EN example, add this key to the existing
+`[reference_set:syn_en_stainless]` section:
+
+```ini
+grid_parent_continuation = 2,5,5,5,6,6
+```
+
+Every covered row requires one populated row-local child occupying the remainder
+of the ITEM width and one row-local material cell. In the extension rows, cells
+under the physical parent's columns must be empty and contained in the extension.
+A failed declaration blocks extraction. Each affected candidate stores its
+declaration context, physical parent span, logical rows, fragments and handles
+in `logical_parent_continuation`; its original field observations remain physical.
 
 Candidate records expose parent_component, child_component, component_path
 and separate parent_source_handles, child_source_handles and material_source_handles.
-A single standalone ITEM has a one-element path. Without a unique standalone
-identity the original ITEM observations remain available and the path is empty.
+A standalone ITEM has a one-element path, standalone_source_handles and empty
+parent and child fields. component_kind distinguishes standalone, shared_standalone,
+parent_child, shared_child and row_local_observations. The last case preserves a
+complete sequence of distinct full-width ITEM cells under one merged material
+anchor without assigning it a single component path. Multiple lines from one
+cell remain its raw observations. No line-by-line material pairing is implied.
+MC:reference-test-summary exposes hierarchy_diagnostics for each stored file,
+including the rejection reason, material and ITEM spans, fragments and handles.
 No component label carries over from a previous row or group.
 
 For horizontal TEXT starting with whitespace, the visible bounding box may
