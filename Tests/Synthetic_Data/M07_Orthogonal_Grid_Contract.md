@@ -150,7 +150,23 @@ Only `extra_item` may map a merged header. Declare its exact horizontal span in
 span must occupy only the header row and contain no other mapped column.
 Every ITEM subcell in that width and the anchored material's row range
 contributes once, including its span, raw fragments, handles and text entities.
-An ITEM cell extending into another record's range blocks extraction.
+A declared vertical ITEM merge may span several material records if it starts
+at the group's ITEM anchor, leaves child columns to its right, stays inside
+the data range and contains the complete material record row range. Each
+such record requires one populated child cell to its right with matching
+rows. Parent and child must each supply a single raw fragment. Crossings,
+missing children and competing child identities block extraction.
+
+Candidate records expose parent_component, child_component, component_path
+and separate parent_source_handles, child_source_handles and material_source_handles.
+A single standalone ITEM has a one-element path. Without a unique standalone
+identity the original ITEM observations remain available and the path is empty.
+No component label carries over from a previous row or group.
+
+For horizontal TEXT starting with whitespace, the visible bounding box may
+establish placement when it lies strictly inside one cell and the anchor is
+to its left within the same row. Aligned and fit modes retain their endpoint
+checks. Stored text includes its original whitespace.
 
 For the reported EN geometry the proposed index lists for `extra_item`,
 `designation` and `extra_cert` are respectively `1,5`, `3,8`, `4,9`.

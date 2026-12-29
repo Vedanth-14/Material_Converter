@@ -10,7 +10,7 @@
 ;;;   M04 Runtime settings validation and resolution
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
-;;;   M07-R3 Merged ITEM headers and source-cell observations
+;;;   M07-R4 Merged ITEM headers and source-cell observations
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -3105,7 +3105,13 @@
          (setq bound (MC:--ref-val cell 'bounds))
          (if (and (> (caar box) (+ (car bound) tolerance)) (< (car (cadr box)) (- (nth 2 bound) tolerance))
                   (> (cadar box) (+ (cadr bound) tolerance)) (< (cadr (cadr box)) (- (nth 3 bound) tolerance))
-                  (MC:--grid-point-in anchor bound tolerance)
+                  (or (MC:--grid-point-in anchor bound tolerance)
+                      (and (equal (MC:--ref-val entity 'type) "AcDbText")
+                           (not (member (MC:--ref-val entity 'alignment) '(3 5)))
+                           (member (substr text 1 1) '(" " "\t"))
+                           (<= (car anchor) (caar box))
+                           (> (cadr anchor) (+ (cadr bound) tolerance))
+                           (< (cadr anchor) (- (nth 3 bound) tolerance))))
                   (if (member (MC:--ref-val entity 'alignment) '(3 5))
                     (MC:--grid-point-in (MC:--ref-val entity 'insertion) bound tolerance) T))
            (setq hits (cons (MC:--ref-val cell 'span) hits))))
@@ -3440,7 +3446,7 @@
 
 (defun MC:--grid-records (grid config filename / cells mapping count end start header errors warnings kv cols column cell expected
                            r group material designation prefix records observations values rr seen other
-                           fields key entry row-end material-col group-columns col last-col anchor mapped)
+                           fields key entry row-end material-col group-columns col last-col anchor mapped parent child children ambiguous item span)
   (setq cells (MC:--ref-val grid 'cells) mapping (MC:--ref-val config 'mapping)
         count (MC:--ref-val config 'group_count) header (MC:--ref-val config 'header)
         start (MC:--ref-val config 'data_start) end (MC:--ref-val config 'data_end)
@@ -3501,7 +3507,7 @@
                       (not (and (> (strlen designation) (strlen prefix)) (equal (substr designation 1 (strlen prefix)) prefix))))
                  (setq errors (cons "schema_mismatch_fictional_designation" errors)))
                 ((= r (MC:--ref-val material 'row))
-                 (setq observations nil)
+                 (setq observations nil parent nil child nil children nil ambiguous nil)
                  (foreach kv mapping
                    (setq anchor (nth group (cdr kv)) last-col (MC:--grid-field-end cells header (car kv) anchor)
                          values nil seen nil rr r)
@@ -3511,7 +3517,14 @@
                        (setq cell (MC:--grid-cell-at cells rr column))
                        (if (and cell (equal (car kv) "extra_item")
                                 (or (< (MC:--ref-val cell 'column) anchor) (> (MC:--ref-val cell 'column_end) last-col)
-                                    (< (MC:--ref-val cell 'row) r) (> (MC:--ref-val cell 'row_end) (MC:--ref-val material 'row_end))))
+                                    (and (or (< (MC:--ref-val cell 'row) r)
+                                             (> (MC:--ref-val cell 'row_end) (MC:--ref-val material 'row_end)))
+                                         (not (and (= (MC:--ref-val cell 'column) anchor)
+                                                   (< (MC:--ref-val cell 'column_end) last-col)
+                                                   (MC:--ref-val cell 'merge_approved)
+                                                   (member (MC:--ref-val cell 'span) (MC:--ref-val config 'spans))
+                                                   (<= start (MC:--ref-val cell 'row)) (<= (MC:--ref-val cell 'row) r)
+                                                   (<= (MC:--ref-val material 'row_end) (MC:--ref-val cell 'row_end)) (<= (MC:--ref-val cell 'row_end) end))))))
                          (setq errors (cons "item_span_crosses_record_range" errors)))
                      (if (null cell) (setq errors (cons "unresolved_mapped_cell" errors))
                        (progn
@@ -3533,7 +3546,33 @@
                    (if (and (/= other material-col) (<= (MC:--ref-val material 'column) other)
                             (>= (MC:--ref-val material 'column_end) other))
                      (setq errors (cons "merged_material_crosses_repeated_groups" errors))))
-                 (setq records (cons (list (cons 'file filename) (cons 'layout (MC:--ref-val config 'layout))
+                 (foreach item (cdr (assoc "extra_item" observations))
+                   (setq span (MC:--ref-val item 'span))
+                   (cond
+                     ((or (< (car span) r) (> (nth 2 span) (MC:--ref-val material 'row_end)))
+                      (if (or parent (/= (length (MC:--ref-val item 'raw_fragments)) 1))
+                        (setq ambiguous T))
+                      (setq parent item))
+                     ((MC:--ref-val item 'raw_text) (setq children (cons item children)))))
+                 (if (and (= (length children) 1)
+                          (= (length (MC:--ref-val (car children) 'raw_fragments)) 1))
+                   (setq child (car children)))
+                 (if (and parent
+                          (or ambiguous (null child)
+                              (<= (cadr (MC:--ref-val child 'span)) (nth 3 (MC:--ref-val parent 'span)))
+                              (/= (car (MC:--ref-val child 'span)) r)
+                              (/= (nth 2 (MC:--ref-val child 'span)) (MC:--ref-val material 'row_end))))
+                   (setq errors (cons "ambiguous_component_hierarchy" errors)))
+                 (setq records (cons (list (cons 'parent_component (MC:--ref-val parent 'raw_text))
+                                           (cons 'child_component (MC:--ref-val child 'raw_text))
+                                           (cons 'component_path (cond (parent (list (MC:--ref-val parent 'raw_text)
+                                                                                    (MC:--ref-val child 'raw_text)))
+                                                                       (child (list (MC:--ref-val child 'raw_text)))))
+                                           (cons 'parent_source_handles (MC:--ref-val parent 'handles))
+                                           (cons 'child_source_handles (MC:--ref-val child 'handles))
+                                           (cons 'material_source_handles
+                                             (mapcar '(lambda (x) (MC:--ref-val x 'handle)) (MC:--ref-val material 'texts)))
+                                           (cons 'file filename) (cons 'layout (MC:--ref-val config 'layout))
                                            (cons 'group (1+ group)) (cons 'span (MC:--ref-val material 'span))
                                            (cons 'raw_designation
                                              (if (> (length (MC:--ref-val material 'raw_fragments)) 1)
@@ -5111,7 +5150,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M07-R3 synthetic reference inspection")
+                            " - Stage 3.4 M07-R4 synthetic reference inspection")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5227,5 +5266,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M07-R3 synthetic reference inspection) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M07-R4 synthetic reference inspection) loaded. Command: MC")
 (princ)
