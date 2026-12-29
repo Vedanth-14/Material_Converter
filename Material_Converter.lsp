@@ -10,7 +10,7 @@
 ;;;   M04 Runtime settings validation and resolution
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
-;;;   M07 Raw entity inspection, conservative grid candidates and schema mapping
+;;;   M07-R1 Region selection, boundary topology, candidate records and summaries
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -2676,9 +2676,9 @@
     result)
 )
 
-;;; M07 pure geometry. One complete rectangular grid per layout is supported.
-;;; Coordinates remain in WCS. Tolerance is 1e-6 drawing units, with no snapping.
-;;; Partial lines, multiple grids, rotated planes and uncertain text fail closed.
+;;; M07-R1 separates raw inspection, unapproved region discovery, configured
+;;; topology and candidate extraction. Verified reference data remains blocked.
+;;; Contract: Tests/Synthetic_Data/M07_Orthogonal_Grid_Contract.md.
 (defun MC:--ref-val (record key) (cdr (assoc key record)))
 
 (defun MC:--ref-point-p (p)
@@ -2694,83 +2694,641 @@
   (if (not bad) sorted)
 )
 
-(defun MC:--ref-grid (entities / lines texts errors xs ys e a b normal rot
-                       xmin xmax ymin ymax plane cells r c hits text box lo hi
-                       handles used bounds ignored key)
-  (foreach e entities
+;;; M07-R1 geometry uses WCS XY regions. Discovery is never extraction approval.
+;;; Each segment is (axis fixed-coordinate start end source-handles).
+(defun MC:--grid-region-p (region tolerance / ok value)
+  (setq ok (and (MC:--proper-list-p region) (= (length region) 4)
+                (numberp tolerance) (>= tolerance 0.000000001) (<= tolerance 1.0)))
+  (if ok
+    (foreach value region
+      (if (not (and (numberp value) (<= (abs value) 1000000000.0))) (setq ok nil))))
+  (and ok (> (- (nth 2 region) (car region)) (* 100 tolerance))
+          (> (- (nth 3 region) (cadr region)) (* 100 tolerance)))
+)
+
+(defun MC:--grid-box-p (box)
+  (and (MC:--proper-list-p box) (= (length box) 2)
+       (MC:--ref-point-p (car box)) (MC:--ref-point-p (cadr box))
+       (<= (caar box) (car (cadr box))) (<= (cadar box) (cadr (cadr box))))
+)
+
+(defun MC:--grid-overlap (box region tolerance)
+  (and (<= (car box) (+ (nth 2 region) tolerance))
+       (>= (nth 2 box) (- (car region) tolerance))
+       (<= (cadr box) (+ (nth 3 region) tolerance))
+       (>= (nth 3 box) (- (cadr region) tolerance)))
+)
+
+(defun MC:--grid-flat-box (box)
+  (list (caar box) (cadar box) (car (cadr box)) (cadr (cadr box)))
+)
+
+;;; Liang-Barsky interval clipping. A zero-sized intersection is a touch.
+(defun MC:--grid-clip (a b region / low high delta index p q first second valid)
+  (setq low 0.0 high 1.0 index 0 valid T)
+  (repeat 2
+    (setq p (nth index a) delta (* 1.0 (- (nth index b) p)))
+    (if (= delta 0.0)
+      (if (or (< p (nth index region)) (> p (nth (+ index 2) region))) (setq valid nil))
+      (progn
+        (setq first (/ (- (nth index region) p) delta)
+              second (/ (- (nth (+ index 2) region) p) delta)
+              low (max low (min first second)) high (min high (max first second)))))
+    (setq index (1+ index)))
+  (if (and valid (<= low high))
+    (list (mapcar '+ a (mapcar '(lambda (x y) (* low (- y x))) a b))
+          (mapcar '+ a (mapcar '(lambda (x y) (* high (- y x))) a b))))
+)
+
+(defun MC:--grid-axis (values tolerance / ordered anchor previous result bad value)
+  (setq ordered (vl-sort values '<))
+  (foreach value ordered
     (cond
-      ((equal (MC:--ref-val e 'type) "AcDbLine") (setq lines (cons e lines)))
-      ((member (MC:--ref-val e 'type) '("AcDbText" "AcDbMText")) (setq texts (cons e texts)))
-      ((not (equal (MC:--ref-val e 'type) "AcDbTable"))
-       (setq errors (cons "unsupported_geometry: non-LINE/TEXT entity in layout" errors)))))
-  (foreach e lines
-    (setq a (MC:--ref-val e 'start) b (MC:--ref-val e 'end))
-    (cond
-      ((not (and (MC:--ref-point-p a) (MC:--ref-point-p b)))
-       (setq errors (cons "invalid_line_coordinates" errors)))
-      ((or (/= (caddr a) (caddr b)) (and plane (/= plane (caddr a))))
-       (setq errors (cons "unsupported_geometry: non-coplanar line" errors)))
-      ((and (= (car a) (car b)) (/= (cadr a) (cadr b)))
-       (setq xs (cons (car a) xs) plane (caddr a)))
-      ((and (= (cadr a) (cadr b)) (/= (car a) (car b)))
-       (setq ys (cons (cadr a) ys) plane (caddr a)))
-      (T (setq errors (cons "unsupported_geometry: diagonal or zero-length line" errors)))))
-  (if (or (< (length xs) 2) (< (length ys) 2))
-    (setq errors (cons "no_complete_rectangular_grid" errors)))
-  (if (null errors)
+      ((null anchor) (setq anchor value result (list value)))
+      ((<= (- value anchor) tolerance) nil)
+      ((<= (- value previous) tolerance) (setq bad T))
+      (T (setq anchor value result (cons value result))))
+    (setq previous value))
+  (if (not bad) (reverse result))
+)
+
+(defun MC:--grid-snap (value axis tolerance / found coordinate)
+  (foreach coordinate axis
+    (if (<= (abs (- value coordinate)) tolerance) (setq found coordinate)))
+  found
+)
+
+(defun MC:--grid-seg-less (a b)
+  (cond
+    ((not (eq (car a) (car b))) (eq (car a) 'h))
+    ((/= (cadr a) (cadr b)) (< (cadr a) (cadr b)))
+    ((/= (nth 2 a) (nth 2 b)) (< (nth 2 a) (nth 2 b)))
+    (T (< (nth 3 a) (nth 3 b))))
+)
+
+;;; Sort indices rather than segments: vl-sort may remove equal input elements.
+(defun MC:--grid-coalesce (segments tolerance / order index last-seg out segment handles)
+  (setq index 0)
+  (repeat (length segments) (setq order (cons index order) index (1+ index)))
+  (setq order (vl-sort order '(lambda (a b)
+    (if (MC:--grid-seg-less (nth a segments) (nth b segments)) T
+      (if (MC:--grid-seg-less (nth b segments) (nth a segments)) nil (< a b))))))
+  (foreach index order
+    (setq segment (nth index segments))
+    (if (and last-seg (eq (car segment) (car last-seg)) (= (cadr segment) (cadr last-seg))
+             (<= (nth 2 segment) (+ (nth 3 last-seg) tolerance)))
+      (setq last-seg (list (car segment) (cadr segment) (nth 2 last-seg)
+                           (max (nth 3 segment) (nth 3 last-seg))
+                           (append (nth 4 last-seg) (nth 4 segment))))
+      (progn
+        (if last-seg (setq out (cons last-seg out)))
+        (setq last-seg segment))))
+  (if last-seg (setq out (cons last-seg out)))
+  (reverse out)
+)
+
+(defun MC:--grid-preprocess (entities region tolerance / segments texts errors warnings ignored selected
+                            e kind a b clipped box plane axis fixed low high xs ys normalized segment)
+  (if (not (MC:--grid-region-p region tolerance))
+    (setq errors (list "invalid_region_or_tolerance"))
     (progn
-      (setq xs (MC:--ref-axis xs) ys (MC:--ref-axis ys))
-      (if (or (null xs) (null ys)) (setq errors (cons "ambiguous_boundaries: near-coincident coordinates" errors)))))
-  (if (null errors)
+      (foreach e entities
+        (setq kind (MC:--ref-val e 'type))
+        (cond
+          ((equal kind "AcDbLine")
+           (setq a (MC:--ref-val e 'start) b (MC:--ref-val e 'end))
+           (cond
+             ((not (and (MC:--ref-point-p a) (MC:--ref-point-p b)))
+              (setq errors (cons "uncertain_line_placement" errors)))
+             ((null (setq clipped (MC:--grid-clip a b region))) (setq ignored (cons e ignored)))
+             (T
+              (setq selected (cons e selected))
+              (cond
+                ((equal a b) (setq warnings (cons "zero_length_line" warnings)))
+                ((equal (car clipped) (cadr clipped))
+                 (setq warnings (cons "region_boundary_touch" warnings)))
+                ((or (> (abs (- (caddr a) (caddr b))) tolerance)
+                     (and plane (> (abs (- (caddr a) plane)) tolerance)))
+                 (setq errors (cons "noncoplanar_geometry" errors)))
+                ((and (> (abs (- (car a) (car b))) tolerance)
+                      (> (abs (- (cadr a) (cadr b))) tolerance))
+                 (setq errors (cons "diagonal_line_in_region" errors)))
+                ((and (<= (abs (- (car a) (car b))) tolerance)
+                      (<= (abs (- (cadr a) (cadr b))) tolerance))
+                 (setq errors (cons "short_line_below_tolerance" errors)))
+                (T
+                 (if (not (equal (list a b) clipped))
+                   (setq warnings (cons "line_clipped_at_region" warnings)))
+                 (setq plane (if plane plane (caddr a))
+                       axis (if (<= (abs (- (car a) (car b))) tolerance) 'v 'h)
+                       fixed (if (eq axis 'v) (/ (+ (car a) (car b)) 2.0) (/ (+ (cadr a) (cadr b)) 2.0))
+                       a (car clipped) b (cadr clipped)
+                       low (if (eq axis 'v) (min (cadr a) (cadr b)) (min (car a) (car b)))
+                       high (if (eq axis 'v) (max (cadr a) (cadr b)) (max (car a) (car b))))
+                 (setq segments (cons (list axis fixed low high (list (MC:--ref-val e 'handle))) segments))
+                 (if (eq axis 'v) (setq xs (cons fixed xs)) (setq ys (cons fixed ys))))))))
+          (T
+           (setq box (MC:--ref-val e 'bounds))
+           (cond
+             ((not (MC:--grid-box-p box)) (setq errors (cons "uncertain_entity_placement" errors)))
+             ((not (MC:--grid-overlap (MC:--grid-flat-box box) region tolerance))
+              (setq ignored (cons e ignored)))
+             ((member kind '("AcDbText" "AcDbMText"))
+              (setq selected (cons e selected) texts (cons e texts)))
+             (T (setq selected (cons e selected) errors (cons "unsupported_entity_in_region" errors)))))))
+      (foreach e selected
+        (if (MC:--ref-val e 'errors)
+          (setq errors (cons "selected_entity_inspection_incomplete" errors)))
+        (if (not (and (MC:--str-p (MC:--ref-val e 'handle)) (/= (MC:--ref-val e 'handle) "")))
+          (setq errors (cons "missing_source_handle" errors))))
+      (setq xs (MC:--grid-axis (append xs (list (car region) (nth 2 region))) tolerance)
+            ys (MC:--grid-axis (append ys (list (cadr region) (nth 3 region))) tolerance))
+      (if (or (null xs) (null ys))
+        (setq errors (cons "ambiguous_coordinate_cluster" errors))
+        (progn
+          (foreach segment segments
+            (setq normalized
+              (cons (list (car segment) (MC:--grid-snap (cadr segment) (if (eq (car segment) 'v) xs ys) tolerance)
+                          (nth 2 segment) (nth 3 segment) (nth 4 segment)) normalized)))
+          (setq normalized (MC:--grid-coalesce normalized tolerance))
+          (if (< (length normalized) (length segments))
+            (setq warnings (cons "duplicate_or_collinear_segments_coalesced" warnings)))))))
+  (list (cons 'segments normalized) (cons 'source_boundary_count (length segments))
+        (cons 'texts (reverse texts)) (cons 'source_entities (reverse selected))
+        (cons 'ignored_count (length ignored)) (cons 'plane plane)
+        (cons 'x_boundaries xs) (cons 'y_boundaries (reverse ys))
+        (cons 'errors (reverse errors)) (cons 'warnings (reverse warnings)))
+)
+
+;;; Coverage distinguishes a complete divider (1), no divider (0), and damage (-1).
+(defun MC:--grid-cover (segments axis fixed low high tolerance / segment full partial)
+  (foreach segment segments
+    (if (and (eq (car segment) axis) (<= (abs (- (cadr segment) fixed)) tolerance))
+      (cond
+        ((and (<= (nth 2 segment) (+ low tolerance)) (>= (nth 3 segment) (- high tolerance)))
+         (setq full T))
+        ((and (< (nth 2 segment) (- high tolerance)) (> (nth 3 segment) (+ low tolerance)))
+         (setq partial T)))))
+  (cond (full 1) (partial -1) (T 0))
+)
+
+(defun MC:--grid-union (groups a b / group merged out)
+  (foreach group groups
+    (if (or (member a group) (member b group)) (setq merged (append merged group))
+      (setq out (cons group out))))
+  (cons merged (reverse out))
+)
+
+(defun MC:--grid-spans-p (spans / ok span value)
+  (setq ok (and (MC:--proper-list-p spans) (<= (length spans) 256)))
+  (if ok
+    (foreach span spans
+      (if (not (and (MC:--proper-list-p span) (= (length span) 4))) (setq ok nil)
+        (progn
+          (foreach value span
+            (if (not (and (eq (type value) 'INT) (> value 0) (<= value 64))) (setq ok nil)))
+          (if (and ok (or (> (car span) (nth 2 span)) (> (cadr span) (nth 3 span))
+                          (and (= (car span) (nth 2 span)) (= (cadr span) (nth 3 span)))))
+            (setq ok nil))))))
+  ok
+)
+
+(defun MC:--grid-topology (prep spans tolerance / xs ys segments nr nc groups r c id cover errors
+                          component rr cc r0 r1 c0 c1 span cells declared merged boundary-count segment)
+  (setq xs (MC:--ref-val prep 'x_boundaries) ys (MC:--ref-val prep 'y_boundaries)
+        segments (MC:--ref-val prep 'segments) nr (1- (length ys)) nc (1- (length xs)))
+  (if (or (< nr 1) (< nc 1) (> nr 64) (> nc 64) (> (* nr nc) 1024)
+          (not (MC:--grid-spans-p spans)))
+    (setq errors (list "invalid_topology_dimensions_or_spans"))
     (progn
-      (setq xmin (car xs) xmax (last xs) ymin (car ys) ymax (last ys))
-      (foreach e lines
-        (setq a (MC:--ref-val e 'start) b (MC:--ref-val e 'end))
-        (if (= (car a) (car b))
-          (setq key (list 'vertical (car a))
-                bounds (and (= (min (cadr a) (cadr b)) ymin) (= (max (cadr a) (cadr b)) ymax)))
-          (setq key (list 'horizontal (cadr a))
-                bounds (and (= (min (car a) (car b)) xmin) (= (max (car a) (car b)) xmax))))
-        (if (or (member key handles) (not bounds))
-          (setq errors (cons "ambiguous_boundaries: duplicate or partial grid line" errors)))
-        (setq handles (cons key handles)))
-      (if (> (* (1- (length xs)) (1- (length ys))) 10000)
-        (setq errors (cons "grid_cell_limit_exceeded" errors)))))
-  (if (null errors)
-    (progn
-      (setq ys (reverse ys) r 0)
-      (while (< r (1- (length ys)))
+      (setq r 0)
+      (repeat nr
         (setq c 0)
-        (while (< c (1- (length xs)))
-          (setq hits nil)
-          (foreach text texts
-            (setq box (MC:--ref-val text 'bounds) lo (car box) hi (cadr box)
-                  rot (MC:--ref-val text 'rotation) normal (MC:--ref-val text 'normal))
-            (if (and (MC:--ref-point-p lo) (MC:--ref-point-p hi)
-                     (numberp rot) (equal rot 0.0 0.000001)
-                     (equal normal '(0.0 0.0 1.0) 0.000001)
-                     (equal (caddr lo) plane 0.000001) (equal (caddr hi) plane 0.000001)
-                     (> (car lo) (+ (nth c xs) 0.000001))
-                     (< (car hi) (- (nth (1+ c) xs) 0.000001))
-                     (> (cadr lo) (+ (nth (1+ r) ys) 0.000001))
-                     (< (cadr hi) (- (nth r ys) 0.000001)))
-              (setq hits (cons text hits))))
+        (repeat nc (setq groups (cons (list (+ (* r nc) c)) groups) c (1+ c)))
+        (setq r (1+ r)))
+      (setq r 0)
+      (repeat nr
+        (setq c 0)
+        (repeat (1+ nc)
+          (setq cover (MC:--grid-cover segments 'v (nth c xs) (nth (1+ r) ys) (nth r ys) tolerance))
           (cond
-            ((null hits) (setq errors (cons (strcat "missing_cell " (itoa (1+ r)) "," (itoa (1+ c))) errors)))
-            ((> (length hits) 1) (setq errors (cons "overlapping_or_duplicate_text: multiple entities in cell" errors))))
-          (foreach text hits (setq used (cons text used)))
-          (setq cells (cons (list (cons 'row (1+ r)) (cons 'column (1+ c))
-                                  (cons 'texts hits) (cons 'raw_text (if (= (length hits) 1) (MC:--ref-val (car hits) 'raw_text)))
-                                  (cons 'bounds (list (nth c xs) (nth (1+ r) ys) (nth (1+ c) xs) (nth r ys)))) cells))
+            ((or (= c 0) (= c nc)) (if (/= cover 1) (setq errors (cons "damaged_outer_boundary" errors))))
+            ((= cover -1) (setq errors (cons "partial_internal_boundary" errors)))
+            ((= cover 0) (setq groups (MC:--grid-union groups (+ (* r nc) (1- c)) (+ (* r nc) c)))))
           (setq c (1+ c)))
         (setq r (1+ r)))
-      (foreach text texts
-        (if (not (member text used))
-          (setq errors (cons "uncertain_cell_association: boundary, external text, rotation or invalid bounds" errors))))))
-  (list (cons 'status (if errors "ambiguous" "candidate"))
-        (cons 'errors (reverse errors)) (cons 'cells (reverse cells))
-        (cons 'x_boundaries xs) (cons 'y_boundaries ys)
-        (cons 'source_entities entities) (cons 'verified nil))
+      (setq r 0)
+      (repeat (1+ nr)
+        (setq c 0)
+        (repeat nc
+          (setq cover (MC:--grid-cover segments 'h (nth r ys) (nth c xs) (nth (1+ c) xs) tolerance))
+          (cond
+            ((or (= r 0) (= r nr)) (if (/= cover 1) (setq errors (cons "damaged_outer_boundary" errors))))
+            ((= cover -1) (setq errors (cons "partial_internal_boundary" errors)))
+            ((= cover 0) (setq groups (MC:--grid-union groups (+ (* (1- r) nc) c) (+ (* r nc) c)))))
+          (setq c (1+ c)))
+        (setq r (1+ r)))
+      (foreach component groups
+        (setq r0 nr r1 0 c0 nc c1 0)
+        (foreach id component
+          (setq rr (fix (/ id nc)) cc (rem id nc)
+                r0 (min r0 rr) r1 (max r1 rr) c0 (min c0 cc) c1 (max c1 cc)))
+        (setq span (list (1+ r0) (1+ c0) (1+ r1) (1+ c1))
+              merged (> (length component) 1))
+        (if (/= (length component) (* (1+ (- r1 r0)) (1+ (- c1 c0))))
+          (setq errors (cons "nonrectangular_connected_cell" errors)))
+        (if merged
+          (progn
+            (if (member span spans) (setq declared (cons span declared))
+              (setq errors (cons "uncertain_merge_requires_declared_span" errors)))
+            (foreach id component
+              (setq rr (fix (/ id nc)) cc (rem id nc))
+              (if (and (< cc c1) (/= 0 (MC:--grid-cover segments 'v (nth (1+ cc) xs) (nth (1+ rr) ys) (nth rr ys) tolerance)))
+                (setq errors (cons "boundary_inside_merged_component" errors)))
+              (if (and (< rr r1) (/= 0 (MC:--grid-cover segments 'h (nth (1+ rr) ys) (nth cc xs) (nth (1+ cc) xs) tolerance)))
+                (setq errors (cons "boundary_inside_merged_component" errors))))))
+        (setq cells
+          (cons (list (cons 'row (1+ r0)) (cons 'column (1+ c0))
+                      (cons 'row_end (1+ r1)) (cons 'column_end (1+ c1))
+                      (cons 'row_span (1+ (- r1 r0))) (cons 'column_span (1+ (- c1 c0)))
+                      (cons 'merged merged) (cons 'span span)
+                      (cons 'merge_approved (if (and merged (member span spans)) T nil))
+                      (cons 'bounds (list (nth c0 xs) (nth (1+ r1) ys) (nth (1+ c1) xs) (nth r0 ys)))) cells)))
+      (foreach span spans
+        (if (or (not (member span declared)) (> (length (vl-remove-if-not '(lambda (x) (equal x span)) spans)) 1))
+          (setq errors (cons "declared_merge_does_not_match_topology" errors))))))
+  (list (cons 'cells (vl-sort cells '(lambda (a b)
+         (if (= (MC:--ref-val a 'row) (MC:--ref-val b 'row))
+           (< (MC:--ref-val a 'column) (MC:--ref-val b 'column))
+           (< (MC:--ref-val a 'row) (MC:--ref-val b 'row))))))
+        (cons 'rows nr) (cons 'columns nc)
+        (cons 'errors (reverse errors)))
+)
+
+
+(defun MC:--grid-point-in (point bounds tolerance)
+  (and (MC:--ref-point-p point)
+       (>= (car point) (- (car bounds) tolerance)) (<= (car point) (+ (nth 2 bounds) tolerance))
+       (>= (cadr point) (- (cadr bounds) tolerance)) (<= (cadr point) (+ (nth 3 bounds) tolerance)))
+)
+
+(defun MC:--grid-text-anchor (entity / alignment kind)
+  (setq kind (MC:--ref-val entity 'type) alignment (MC:--ref-val entity 'alignment))
+  (cond
+    ((equal kind "AcDbMText")
+     (if (member (MC:--ref-val entity 'attachment) '(1 2 3 4 5 6 7 8 9))
+       (MC:--ref-val entity 'insertion)))
+    ((and (eq (type alignment) 'INT) (>= alignment 0) (<= alignment 14))
+     (if (= alignment 0) (MC:--ref-val entity 'insertion) (MC:--ref-val entity 'alignment_point))))
+)
+
+(defun MC:--grid-text-less (a b)
+  (> (cadr (cadr (MC:--ref-val a 'bounds))) (cadr (cadr (MC:--ref-val b 'bounds))))
+)
+
+(defun MC:--grid-populate (cells texts plane tolerance policy / entity text box anchor rot normal hits cell bound
+                          errors warnings populated fragments ordered index order values value previous raw conflict)
+  (foreach entity texts
+    (setq text (MC:--ref-val entity 'raw_text) box (MC:--ref-val entity 'bounds)
+          anchor (MC:--grid-text-anchor entity) rot (MC:--ref-val entity 'rotation)
+          normal (MC:--ref-val entity 'normal) hits nil)
+    (cond
+      ((and (MC:--str-p text) (= (MC:--trim text) ""))
+       (setq warnings (cons "empty_text_ignored" warnings)))
+      ((or (not (numberp rot)) (> (abs rot) 0.000001)
+           (not (equal normal '(0.0 0.0 1.0) 0.000001)))
+       (setq errors (cons "unsupported_text_rotation_or_normal" errors)))
+      ((not (and (MC:--str-p text) (MC:--grid-box-p box) (MC:--ref-point-p anchor)
+                 (numberp plane) (<= (abs (- (caddr (car box)) plane)) tolerance)
+                 (<= (abs (- (caddr (cadr box)) plane)) tolerance)
+                 (<= (abs (- (caddr anchor) plane)) tolerance)))
+       (setq errors (cons "uncertain_text_placement" errors)))
+      (T
+       (foreach cell cells
+         (setq bound (MC:--ref-val cell 'bounds))
+         (if (and (> (caar box) (+ (car bound) tolerance)) (< (car (cadr box)) (- (nth 2 bound) tolerance))
+                  (> (cadar box) (+ (cadr bound) tolerance)) (< (cadr (cadr box)) (- (nth 3 bound) tolerance))
+                  (MC:--grid-point-in anchor bound tolerance)
+                  (if (member (MC:--ref-val entity 'alignment) '(3 5))
+                    (MC:--grid-point-in (MC:--ref-val entity 'insertion) bound tolerance) T))
+           (setq hits (cons (MC:--ref-val cell 'span) hits))))
+       (if (= (length hits) 1)
+         (setq fragments (cons (list (car hits) entity) fragments))
+         (setq errors (cons "text_crosses_boundary_or_uncertain_association" errors))))))
+  (foreach cell cells
+    (setq hits nil values nil raw nil conflict nil)
+    (foreach entity fragments
+      (if (equal (car entity) (MC:--ref-val cell 'span)) (setq hits (cons (cadr entity) hits))))
+    (foreach entity hits
+      (setq text (MC:--ref-val entity 'raw_text))
+      (if (not (member text values)) (setq values (cons text values))))
+    (cond
+      ((null hits) (setq warnings (cons "empty_cell" warnings)))
+      ((= (length values) 1)
+       (setq raw (car values))
+       (if (> (length hits) 1) (setq warnings (cons "duplicate_text_same_value" warnings))))
+      ((equal policy "lines")
+       (setq index 0 order nil previous nil raw "")
+       (repeat (length hits) (setq order (cons index order) index (1+ index)))
+       (setq order (vl-sort order '(lambda (a b)
+         (if (MC:--grid-text-less (nth a hits) (nth b hits)) T
+           (if (MC:--grid-text-less (nth b hits) (nth a hits)) nil (< a b))))))
+       (foreach index order
+         (setq entity (nth index hits) box (MC:--ref-val entity 'bounds))
+         (if (and previous (>= (+ (cadr (cadr box)) tolerance) (cadar previous)))
+           (setq conflict T))
+         (setq raw (strcat raw (if (= raw "") "" "\n") (MC:--ref-val entity 'raw_text))
+               previous box))
+       (if conflict (setq raw nil errors (cons "conflicting_or_overlapping_cell_text" errors))))
+      (T (setq errors (cons "conflicting_cell_text" errors))))
+    (setq populated (cons (append cell (list (cons 'raw_text raw) (cons 'texts hits)
+                                             (cons 'raw_fragments (mapcar '(lambda (x) (MC:--ref-val x 'raw_text)) hits))))
+                          populated)))
+  (list (cons 'cells (reverse populated)) (cons 'errors (reverse errors)) (cons 'warnings (reverse warnings)))
+)
+
+(defun MC:--grid-build (entities region tolerance spans policy / prep topology population errors)
+  (setq prep (MC:--grid-preprocess entities region tolerance)
+        errors (MC:--ref-val prep 'errors))
+  (if (not (member policy '("single" "lines"))) (setq errors (cons "invalid_text_policy" errors)))
+  (if (null errors)
+    (progn
+      (setq topology (MC:--grid-topology prep spans tolerance)
+            errors (MC:--ref-val topology 'errors))
+      (setq population (MC:--grid-populate (MC:--ref-val topology 'cells) (MC:--ref-val prep 'texts)
+                                           (MC:--ref-val prep 'plane) tolerance policy))
+      (setq errors (append errors (MC:--ref-val population 'errors)))))
+  (list (cons 'status (if errors "uncertain" "candidate"))
+        (cons 'region region) (cons 'tolerance tolerance)
+        (cons 'rows (MC:--ref-val topology 'rows)) (cons 'columns (MC:--ref-val topology 'columns))
+        (cons 'cells (MC:--ref-val population 'cells))
+        (cons 'boundary_count (length (MC:--ref-val prep 'segments)))
+        (cons 'source_boundary_count (MC:--ref-val prep 'source_boundary_count))
+        (cons 'boundaries (MC:--ref-val prep 'segments))
+        (cons 'x_boundaries (MC:--ref-val prep 'x_boundaries)) (cons 'y_boundaries (MC:--ref-val prep 'y_boundaries))
+        (cons 'errors errors) (cons 'warnings (append (MC:--ref-val prep 'warnings) (MC:--ref-val population 'warnings)))
+        (cons 'ignored_count (MC:--ref-val prep 'ignored_count))
+        (cons 'verified nil))
+)
+
+;;; Compatibility inspection helper. It never discovers and approves a region.
+(defun MC:--ref-grid (entities)
+  (list (cons 'status "not_configured") (cons 'candidate_regions (MC:--grid-discover entities))
+        (cons 'cells nil) (cons 'errors nil) (cons 'verified nil))
+)
+
+(defun MC:--grid-touch (a b tolerance / aa ab ba bb)
+  (setq aa (MC:--ref-val a 'start) ab (MC:--ref-val a 'end)
+        ba (MC:--ref-val b 'start) bb (MC:--ref-val b 'end))
+  (and (<= (abs (- (caddr aa) (caddr ba))) tolerance)
+       (MC:--grid-overlap (list (min (car aa) (car ab)) (min (cadr aa) (cadr ab))
+                                (max (car aa) (car ab)) (max (cadr aa) (cadr ab)))
+                         (list (min (car ba) (car bb)) (min (cadr ba) (cadr bb))
+                               (max (car ba) (car bb)) (max (cadr ba) (cadr bb))) tolerance))
+)
+
+(defun MC:--grid-discover (entities / groups group e a b joined keep connected other candidates
+                          xmin ymin xmax ymax h v handles)
+  (foreach e entities
+    (setq a (MC:--ref-val e 'start) b (MC:--ref-val e 'end))
+    (if (and (equal (MC:--ref-val e 'type) "AcDbLine")
+             (MC:--ref-point-p a) (MC:--ref-point-p b) (not (equal a b))
+             (equal (caddr a) (caddr b) 0.000001)
+             (or (equal (car a) (car b) 0.000001) (equal (cadr a) (cadr b) 0.000001)))
+      (progn
+        (setq joined (list e) keep nil)
+        (foreach group groups
+          (setq connected nil)
+          (foreach other group (if (MC:--grid-touch e other 0.000001) (setq connected T)))
+          (if connected (setq joined (append joined group)) (setq keep (cons group keep))))
+        (setq groups (cons joined (reverse keep))))))
+  (foreach group groups
+    (setq xmin nil ymin nil xmax nil ymax nil h 0 v 0 handles nil)
+    (foreach e group
+      (setq a (MC:--ref-val e 'start) b (MC:--ref-val e 'end)
+            xmin (min (if xmin xmin (car a)) (car a) (car b))
+            xmax (max (if xmax xmax (car a)) (car a) (car b))
+            ymin (min (if ymin ymin (cadr a)) (cadr a) (cadr b))
+            ymax (max (if ymax ymax (cadr a)) (cadr a) (cadr b)))
+      (if (equal (car a) (car b) 0.000001) (setq v (1+ v)) (setq h (1+ h)))
+      (setq handles (cons (MC:--ref-val e 'handle) handles)))
+    (if (and (>= h 2) (>= v 2) (< xmin xmax) (< ymin ymax))
+      (setq candidates (cons (list (cons 'region (list xmin ymin xmax ymax))
+                                   (cons 'source_handles (reverse handles))
+                                   (cons 'status "candidate_only") (cons 'approved nil)) candidates))))
+  (reverse candidates)
+)
+
+;;; Offline region preview only. No drawing reads, hashing or extraction approval.
+(defun MC:reference-reconstruct (inspection layout region tolerance / group selected)
+  (if (assoc 'inspection inspection) (setq inspection (MC:--ref-val inspection 'inspection)))
+  (foreach group (MC:--ref-val inspection 'layouts)
+    (if (equal layout (MC:--ref-val group 'layout)) (setq selected (cons group selected))))
+  (if (= (length selected) 1)
+    (MC:--grid-build (MC:--ref-val (car selected) 'entities) region tolerance nil "single")
+    (list (cons 'status "invalid_layout") (cons 'errors (list "require_one_explicit_layout")) (cons 'verified nil)))
+)
+
+
+;;; Strict decimal text parser; no READ, exponent notation or evaluated forms.
+(defun MC:--grid-number (text / body parts number)
+  (if (and (MC:--str-p text) (> (strlen text) 0) (<= (strlen text) 24))
+    (progn
+      (setq body text)
+      (if (= (substr body 1 1) "-") (setq body (substr body 2)))
+      (setq parts (MC:--split body "."))
+      (if (and (<= (length parts) 2) (MC:--digits-p (car parts))
+               (if (= (length parts) 2) (MC:--digits-p (cadr parts)) T))
+        (progn
+          (setq number (atof text))
+          (if (<= (abs number) 1000000000.0) number)))))
+)
+
+(defun MC:--grid-number-list (text integers / result part value ok)
+  (setq ok (and (MC:--str-p text) (> (strlen text) 0) (<= (strlen text) 1024)))
+  (if ok
+    (foreach part (MC:--split text ",")
+      (setq part (MC:--trim part)
+            value (if integers (MC:--int-in-p part 1 64) (MC:--grid-number part)))
+      (if (null value) (setq ok nil) (setq result (cons value result)))))
+  (if ok (reverse result))
+)
+
+(defun MC:--grid-config (schema sid / sections spec columns headers region tolerance spans text part span
+                        errors row-start row-end header policy designation-policy merge-policy mapping kv field
+                        numbers labels used n group-count count index group cols seen span-key)
+  (setq sections (cdr (assoc 'sections schema))
+        spec (MC:--sect-find sections (strcat "reference_set:" sid))
+        columns (MC:--sect-find sections (strcat "columns:" sid))
+        headers (MC:--sect-find sections (strcat "grid_headers:" sid)))
+  (if (not (and (equal (cdr (assoc 'status schema)) "ok")
+                (equal (MC:--sect-val (MC:--sect-find sections "meta") "format_version") "1")
+                (equal (MC:--sect-val (MC:--sect-find sections "meta") "data_class") "synthetic")
+                (equal (MC:--sect-val (MC:--sect-find sections "meta") "status") "test_only")
+                (equal (MC:--sect-val spec "table_source") "orthogonal_grid")
+                (equal (MC:--sect-val spec "enabled") "on")))
+    (setq errors (cons "invalid_synthetic_grid_schema" errors)))
+  (foreach kv (MC:--ref-val spec 'kv)
+    (if (not (member (car kv) '("side" "material_class" "file" "enabled" "layout" "table_source"
+                               "header_row" "data_start_row" "data_end_row"
+                               "grid_region" "grid_tolerance" "grid_merges" "grid_text_policy"
+                               "grid_designation_policy" "grid_merge_policy")))
+      (setq errors (cons (strcat "unknown_or_native_grid_key: " (car kv)) errors))))
+  (setq text (MC:--sect-val spec "layout"))
+  (if (not (and (MC:--str-p text) (/= (MC:--trim text) "")
+                (not (vl-string-search "*" text)) (not (vl-string-search "?" text))))
+    (setq errors (cons "grid_requires_explicit_layout" errors)))
+  (setq region (MC:--grid-number-list (MC:--sect-val spec "grid_region") nil)
+        tolerance (MC:--grid-number (MC:--sect-val spec "grid_tolerance"))
+        header (MC:--int-in-p (MC:--sect-val spec "header_row") 1 64)
+        row-start (MC:--int-in-p (MC:--sect-val spec "data_start_row") 1 64)
+        row-end (MC:--sect-val spec "data_end_row")
+        row-end (if (equal row-end "auto") 'auto (MC:--int-in-p row-end 1 64))
+        policy (MC:--sect-val spec "grid_text_policy")
+        designation-policy (MC:--sect-val spec "grid_designation_policy")
+        merge-policy (MC:--sect-val spec "grid_merge_policy"))
+  (if (not (MC:--grid-region-p region tolerance)) (setq errors (cons "invalid_region_or_tolerance" errors)))
+  (if (not (and header row-start row-end (< header row-start)
+                (or (eq row-end 'auto) (<= row-start row-end))))
+    (setq errors (cons "invalid_grid_row_selection" errors)))
+  (if (not (member policy '("single" "lines"))) (setq errors (cons "invalid_grid_text_policy" errors)))
+  (if (not (member designation-policy '("fictional_test" "raw_candidate")))
+    (setq errors (cons "grid_designation_policy_requires_explicit_choice" errors)))
+  (if (not (member merge-policy '("reject" "anchor_once")))
+    (setq errors (cons "invalid_grid_merge_policy" errors)))
+  (setq text (MC:--sect-val spec "grid_merges"))
+  (if (not (equal text "none"))
+    (if (and (MC:--str-p text) (> (strlen text) 0) (<= (strlen text) 4096))
+      (foreach part (MC:--split text ";")
+        (setq span (MC:--grid-number-list (MC:--trim part) T))
+        (if (or (not (MC:--grid-spans-p (list span))) (member span spans))
+          (setq errors (cons "invalid_or_duplicate_merge_span" errors))
+          (setq spans (cons span spans))))
+      (setq errors (cons "grid_merges_must_be_explicit" errors))))
+  (if (not (MC:--grid-spans-p spans)) (setq errors (cons "invalid_merge_span_list" errors)))
+  (if (not (equal (MC:--sect-val columns "column_mode") "index"))
+    (setq errors (cons "grid_requires_explicit_column_indices" errors)))
+  (foreach kv (MC:--ref-val columns 'kv)
+    (setq field (car kv))
+    (if (not (equal field "column_mode"))
+      (progn
+        (setq numbers (MC:--grid-number-list (cadr kv) T))
+        (if (not (or (member field '("designation" "description" "uns" "cross_ref")) (MC:--extra-field-p field)))
+          (setq errors (cons "invalid_grid_field_name" errors)))
+        (if (not (and numbers (<= (length numbers) 16)))
+          (setq errors (cons "invalid_grid_column_list" errors)))
+        (if (null group-count) (setq group-count (length numbers)))
+        (if (/= group-count (length numbers)) (setq errors (cons "inconsistent_repeated_column_groups" errors)))
+        (foreach n numbers
+          (if (member n used) (setq errors (cons "duplicate_mapped_column" errors)))
+          (setq used (cons n used)))
+        (setq text (MC:--sect-val headers field))
+        (if (not (and (MC:--str-p text) (/= (MC:--trim text) "")))
+          (setq errors (cons (strcat "missing_expected_header: " field) errors)))
+        (setq mapping (cons (cons field numbers) mapping)))))
+  (if (null (assoc "designation" mapping)) (setq errors (cons "missing_designation_mapping" errors)))
+  (foreach kv (MC:--ref-val headers 'kv)
+    (if (not (assoc (car kv) mapping)) (setq errors (cons "unmapped_expected_header" errors))))
+  (if (and (null errors) group-count (> group-count 0))
+    (progn
+      (setq index 0 seen nil)
+      (repeat group-count
+        (setq cols nil)
+        (foreach kv mapping (setq cols (cons (nth index (cdr kv)) cols)))
+        (if (and seen (<= (apply 'min cols) seen))
+          (setq errors (cons "overlapping_or_unordered_column_groups" errors)))
+        (setq seen (apply 'max cols) index (1+ index)))))
+  (list (cons 'errors (reverse errors)) (cons 'region region) (cons 'tolerance tolerance)
+        (cons 'layout (MC:--sect-val spec "layout")) (cons 'spans (reverse spans))
+        (cons 'text_policy policy) (cons 'merge_policy merge-policy) (cons 'designation_policy designation-policy)
+        (cons 'header header) (cons 'data_start row-start) (cons 'data_end row-end)
+        (cons 'mapping (reverse mapping)) (cons 'headers (MC:--ref-val headers 'kv))
+        (cons 'group_count group-count) (cons 'source_set_id sid)
+        (cons 'schema_side (MC:--sect-val spec "side")) (cons 'schema_material_class (MC:--sect-val spec "material_class")))
+)
+
+(defun MC:--grid-cell-at (cells row column / cell found)
+  (foreach cell cells
+    (if (and (<= (MC:--ref-val cell 'row) row) (>= (MC:--ref-val cell 'row_end) row)
+             (<= (MC:--ref-val cell 'column) column) (>= (MC:--ref-val cell 'column_end) column))
+      (setq found (cons cell found))))
+  (if (= (length found) 1) (car found))
+)
+
+(defun MC:--grid-records (grid config filename / cells mapping count end start header errors warnings kv cols column cell expected
+                           r group material designation prefix records observations values rr seen other
+                           fields key entry row-end material-col group-columns col)
+  (setq cells (MC:--ref-val grid 'cells) mapping (MC:--ref-val config 'mapping)
+        count (MC:--ref-val config 'group_count) header (MC:--ref-val config 'header)
+        start (MC:--ref-val config 'data_start) end (MC:--ref-val config 'data_end)
+        end (if (eq end 'auto) (MC:--ref-val grid 'rows) end))
+  (if (not (and (equal (MC:--ref-val grid 'status) "candidate")
+                (null (MC:--ref-val config 'errors)) end (<= start end) (<= end (MC:--ref-val grid 'rows))))
+    (setq errors (list "unavailable_grid_or_invalid_data_range"))
+    (progn
+      (foreach kv mapping
+        (setq expected (cadr (assoc (car kv) (MC:--ref-val config 'headers))))
+        (foreach column (cdr kv)
+          (setq cell (MC:--grid-cell-at cells header column))
+          (if (not (and cell (not (MC:--ref-val cell 'merged))
+                        (MC:--str-p (MC:--ref-val cell 'raw_text))
+                        (equal (MC:--trim (MC:--ref-val cell 'raw_text)) expected)))
+            (setq errors (cons "schema_mismatch_header_or_column" errors)))))
+      (if (null errors)
+        (progn
+          (setq r start prefix (strcat "TEST-" (MC:--ref-val config 'schema_side) "-"))
+          (while (<= r end)
+            (setq group 0)
+            (repeat count
+              (setq material-col (nth group (cdr (assoc "designation" mapping)))
+                    material (MC:--grid-cell-at cells r material-col)
+                    designation (MC:--ref-val material 'raw_text))
+              (cond
+                ((not (and (MC:--str-p designation) (/= (MC:--trim designation) "")))
+                 (setq errors (cons "empty_material_cell" errors)))
+                ((and (MC:--ref-val material 'merged) (equal (MC:--ref-val config 'merge_policy) "reject"))
+                 (setq errors (cons "merged_material_requires_anchor_once_policy" errors)))
+                ((or (< (MC:--ref-val material 'row) start) (> (MC:--ref-val material 'row_end) end))
+                 (setq errors (cons "material_span_crosses_data_range" errors)))
+                ((and (equal (MC:--ref-val config 'designation_policy) "fictional_test")
+                      (not (and (> (strlen designation) (strlen prefix)) (equal (substr designation 1 (strlen prefix)) prefix))))
+                 (setq errors (cons "schema_mismatch_fictional_designation" errors)))
+                ((= r (MC:--ref-val material 'row))
+                 (setq observations nil)
+                 (foreach kv mapping
+                   (setq column (nth group (cdr kv)) values nil seen nil rr r)
+                   (while (<= rr (MC:--ref-val material 'row_end))
+                     (setq cell (MC:--grid-cell-at cells rr column))
+                     (if (null cell) (setq errors (cons "unresolved_mapped_cell" errors))
+                       (progn
+                         (if (and (not (equal (car kv) "designation"))
+                                  (equal (MC:--ref-val cell 'span) (MC:--ref-val material 'span)))
+                           (setq errors (cons "material_span_covers_another_field" errors)))
+                         (if (not (member (MC:--ref-val cell 'span) seen))
+                           (progn
+                             (setq values (cons (list (cons 'span (MC:--ref-val cell 'span))
+                                                      (cons 'raw_text (MC:--ref-val cell 'raw_text))
+                                                      (cons 'raw_fragments (MC:--ref-val cell 'raw_fragments))
+                                                      (cons 'handles (mapcar '(lambda (x) (MC:--ref-val x 'handle)) (MC:--ref-val cell 'texts)))) values))
+                             (setq seen (cons (MC:--ref-val cell 'span) seen))))))
+                     (setq rr (1+ rr)))
+                   (setq observations (cons (cons (car kv) (reverse values)) observations)))
+                 (foreach other (cdr (assoc "designation" mapping))
+                   (if (and (/= other material-col) (<= (MC:--ref-val material 'column) other)
+                            (>= (MC:--ref-val material 'column_end) other))
+                     (setq errors (cons "merged_material_crosses_repeated_groups" errors))))
+                 (setq records (cons (list (cons 'file filename) (cons 'layout (MC:--ref-val config 'layout))
+                                           (cons 'group (1+ group)) (cons 'span (MC:--ref-val material 'span))
+                                           (cons 'raw_designation designation) (cons 'field_observations (reverse observations))
+                                           (cons 'source_set_id (MC:--ref-val config 'source_set_id))
+                                           (cons 'schema_declared_side (MC:--ref-val config 'schema_side))
+                                           (cons 'schema_declared_material_class (MC:--ref-val config 'schema_material_class))
+                                           (cons 'side nil) (cons 'material_class nil)
+                                           (cons 'verified nil)) records))))
+              (setq group (1+ group)))
+            (setq r (1+ r)))))))
+  (list (cons 'candidate_records (if errors nil (reverse records)))
+        (cons 'errors (reverse errors)) (cons 'verified nil))
 )
 
 ;;; Owned child COM objects are registered immediately, then released in reverse
@@ -2807,7 +3365,7 @@
         (cons 'range (list top bottom left right)))
 )
 
-(defun MC:--ref-entity (object layout / kind out property pair bounds rows columns row column cells value merge)
+(defun MC:--ref-entity-core (object layout / kind out property pair bounds rows columns row column cells value merge)
   (setq kind (MC:--ref-property object 'ObjectName)
         out (list (cons 'type kind) (cons 'layout layout)
                   (cons 'handle (MC:--ref-property object 'Handle))
@@ -2855,7 +3413,7 @@
   out
 )
 
-(defun MC:--ref-scan (doc / layouts count index layout block entity objects object-index name entities groups grid)
+(defun MC:--ref-scan (doc / layouts count index layout block entity objects object-index name entities groups grid group-errors)
   (setq layouts (MC:--ref-own (vla-get-Layouts doc))
         count (vla-get-Count layouts) index 0)
   (if (> count 100) (setq MC:--ref-errors (cons "layout_limit_exceeded" MC:--ref-errors)))
@@ -2863,15 +3421,15 @@
     (setq layout (MC:--ref-own (vla-Item layouts index))
           name (vla-get-Name layout)
           block (MC:--ref-own (vla-get-Block layout))
-          objects (vla-get-Count block) object-index 0 entities nil)
-    (if (> objects 2000) (setq MC:--ref-errors (cons "entity_limit_exceeded" MC:--ref-errors)))
+          objects (vla-get-Count block) object-index 0 entities nil group-errors nil)
+    (if (> objects 2000) (setq group-errors (list "entity_limit_exceeded")))
     (while (and (< object-index objects) (< object-index 2000))
       (setq entity (MC:--ref-own (vla-Item block object-index)))
       (setq entities (cons (MC:--ref-entity entity name) entities))
       (setq object-index (1+ object-index)))
     (setq entities (reverse entities))
     (setq grid (MC:--ref-grid entities))
-    (setq groups (cons (list (cons 'layout name) (cons 'entities entities) (cons 'reconstruction grid)) groups))
+    (setq groups (cons (list (cons 'layout name) (cons 'entities entities) (cons 'reconstruction grid) (cons 'errors group-errors)) groups))
     (setq index (1+ index)))
   (reverse groups)
 )
@@ -2956,16 +3514,16 @@
   (list (cons 'errors (reverse errors)) (cons 'records (if (null errors) (reverse records) nil)))
 )
 
-(defun MC:--ref-extract-data (inspection filename / root schema sid spec columns layouts group entity candidates
-                              index title cell match result errors)
-  (setq root (MC:--dbx-root)
-        schema (MC:--parse-config-core (strcat root "\\synthetic_reference_schema.txt")
-                  "synthetic" nil nil 'dbx-meta MC:*session*)
-        sid (cadr (assoc filename (MC:--dbx-files)))
+(defun MC:--ref-extract-native (inspection filename schema / root sid spec columns layouts group entity candidates
+                              index title cell match result errors kv)
+  (setq sid (cadr (assoc filename (MC:--dbx-files)))
         spec (MC:--sect-find (cdr (assoc 'sections schema)) (strcat "reference_set:" sid))
         columns (MC:--sect-find (cdr (assoc 'sections schema)) (strcat "columns:" sid)))
   (if (not (equal (cdr (assoc 'status schema)) "ok"))
     (setq errors (list "schema_unavailable")))
+  (foreach kv (MC:--ref-val spec 'kv)
+    (if (equal (vl-string-search "grid_" (car kv)) 0)
+      (setq errors (cons "native_schema_contains_grid_keys" errors))))
   (foreach group (MC:--ref-val inspection 'layouts)
     (setq index 0)
     (if (member (MC:--sect-val spec "layout") (list "*" (MC:--ref-val group 'layout)))
@@ -2982,7 +3540,10 @@
               ((and (equal (MC:--sect-val spec "table_select") "title_contains")
                     (MC:--sect-val spec "table_match") (/= (MC:--sect-val spec "table_match") ""))
                (setq match (vl-string-search (MC:--sect-val spec "table_match") title))))
-            (if match (setq candidates (cons entity candidates))))))))
+            (if match
+              (progn
+                (setq errors (append errors (MC:--ref-val entity 'errors) (MC:--ref-val group 'errors)))
+                (setq candidates (cons entity candidates)))))))))
   (if (/= (length candidates) 1)
     (setq errors (cons "schema_mismatch: require exactly one selected native table; LINE/TEXT extraction requires an explicit schema extension" errors)))
   (if (and (null errors) (equal (MC:--ref-val inspection 'status) "ok"))
@@ -2994,6 +3555,128 @@
                 (cons 'records (if (null errors) (MC:--ref-val result 'records)))
                 (cons 'extraction_verified (if (null errors) T nil)))
           (MC:--assoc-set (MC:--dbx-result (if errors "schema_mismatch" "ok") nil) 'errors errors))
+)
+
+;;; Resolve only the selected layout. Raw inspection and discovery remain available
+;;; even when schema selection, topology or material-column validation fails.
+(defun MC:--ref-extract-data (inspection filename / root schema sid spec source config group selected grid mapped errors result)
+  (setq root (MC:--dbx-root)
+        schema (MC:--parse-config-core (strcat root "\\synthetic_reference_schema.txt")
+                  "synthetic" nil nil 'dbx-meta MC:*session*)
+        sid (cadr (assoc filename (MC:--dbx-files)))
+        spec (MC:--sect-find (cdr (assoc 'sections schema)) (strcat "reference_set:" sid))
+        source (MC:--sect-val spec "table_source"))
+  (cond
+    ((or (null source) (equal source "native_table"))
+     (setq result (MC:--ref-extract-native inspection filename schema))
+     (setq result (MC:--assoc-set result 'candidate_records (MC:--ref-val result 'records)))
+     (setq result (MC:--assoc-set result 'extraction_verified nil))
+     result)
+    ((not (equal source "orthogonal_grid"))
+     (cons (cons 'inspection inspection) (MC:--dbx-result "schema_mismatch" "invalid_table_source")))
+    (T
+     (setq config (MC:--grid-config schema sid) errors (MC:--ref-val config 'errors))
+     (foreach group (MC:--ref-val inspection 'layouts)
+       (if (equal (MC:--ref-val group 'layout) (MC:--ref-val config 'layout))
+         (setq selected (cons group selected))))
+     (if (/= (length selected) 1) (setq errors (cons "selected_layout_missing_or_ambiguous" errors)))
+     (setq errors (append errors (MC:--ref-val (car selected) 'errors)))
+     (if (null errors)
+       (progn
+         (setq grid (MC:--grid-build (MC:--ref-val (car selected) 'entities)
+                       (MC:--ref-val config 'region) (MC:--ref-val config 'tolerance)
+                       (MC:--ref-val config 'spans) (MC:--ref-val config 'text_policy)))
+         (setq grid (cons (cons 'layout (MC:--ref-val config 'layout)) grid)
+               errors (MC:--ref-val grid 'errors))
+         (if (null errors)
+           (progn
+             (setq mapped (MC:--grid-records grid config filename))
+             (setq errors (MC:--ref-val mapped 'errors))))))
+     (append (list (cons 'inspection inspection) (cons 'reconstruction grid)
+                   (cons 'candidate_records (if errors nil (MC:--ref-val mapped 'candidate_records)))
+                   (cons 'extraction_verified nil))
+             (MC:--assoc-set (MC:--dbx-result (if errors "schema_mismatch" "candidate") nil)
+                             'errors errors))))
+)
+
+;;; Each entity owns its property diagnostics. Unrelated layout entities cannot
+;;; invalidate an independently selected region solely through missing properties.
+(defun MC:--ref-entity (object layout / MC:--ref-errors result bounds)
+  (setq result (vl-catch-all-apply 'MC:--ref-entity-core (list object layout)))
+  (if (vl-catch-all-error-p result)
+    (progn
+      (setq MC:--ref-errors (cons (MC:--exception-message "entity inspection" result) MC:--ref-errors))
+      (setq result (list (cons 'layout layout) (cons 'type (MC:--ref-property object 'ObjectName))
+                         (cons 'handle (MC:--ref-property object 'Handle))))))
+  (if (and (not (equal (MC:--ref-val result 'type) "AcDbLine")) (null (assoc 'bounds result)))
+    (progn
+      (setq bounds (vl-catch-all-apply 'MC:--ref-bounds (list object)))
+      (if (vl-catch-all-error-p bounds)
+        (setq MC:--ref-errors (cons (MC:--exception-message "entity bounding box" bounds) MC:--ref-errors))
+        (setq result (cons (cons 'bounds bounds) result)))))
+  (cons (cons 'errors (reverse MC:--ref-errors)) result)
+)
+
+(defun MC:--ref-counts (values / result value old)
+  (foreach value values
+    (setq old (assoc value result))
+    (setq result (MC:--assoc-set result value (if old (1+ (cdr old)) 1))))
+  result
+)
+
+(defun MC:--ref-error-counts (errors / categories error)
+  (foreach error errors
+    (if (MC:--str-p error) (setq categories (cons (car (MC:--split error ":")) categories))))
+  (MC:--ref-counts (reverse categories))
+)
+
+;;; Pure compact rendering of a stored result. No session bootstrap or COM calls.
+(defun MC:reference-test-summary (test-result / tests item inspection group layouts entities grid
+                                    cells merged cell errors summaries entity candidate)
+  (setq tests (if (assoc 'tests test-result) (MC:--ref-val test-result 'tests) (list test-result)))
+  (foreach item tests
+    (setq inspection (if (assoc 'inspection item) (MC:--ref-val item 'inspection) item)
+          layouts nil)
+    (foreach group (MC:--ref-val inspection 'layouts)
+      (setq entities (MC:--ref-val group 'entities) errors (MC:--ref-val group 'errors)
+            grid (MC:--ref-val item 'reconstruction) merged 0)
+      (if (not (equal (MC:--ref-val grid 'layout) (MC:--ref-val group 'layout))) (setq grid nil))
+      (if (null grid) (setq grid (MC:--ref-val group 'reconstruction)))
+      (setq cells (MC:--ref-val grid 'cells))
+      (foreach cell cells (if (MC:--ref-val cell 'merged) (setq merged (1+ merged))))
+      (foreach entity entities (setq errors (append errors (MC:--ref-val entity 'errors))))
+      (setq layouts
+        (cons (list (cons 'layout (MC:--ref-val group 'layout))
+                    (cons 'entity_count (length entities))
+                    (cons 'entity_counts (MC:--ref-counts (mapcar '(lambda (x) (MC:--ref-val x 'type)) entities)))
+                    (cons 'candidate_regions (mapcar '(lambda (x) (MC:--ref-val x 'region))
+                                                      (MC:--ref-val (MC:--ref-val group 'reconstruction) 'candidate_regions)))
+                    (cons 'reconstruction_status (MC:--ref-val grid 'status))
+                    (cons 'configured_region (MC:--ref-val grid 'region))
+                    (cons 'boundary_count (MC:--ref-val grid 'boundary_count))
+                    (cons 'source_boundary_count (MC:--ref-val grid 'source_boundary_count))
+                    (cons 'cell_count (length cells)) (cons 'merged_cell_count merged)
+                    (cons 'error_counts (MC:--ref-error-counts (append errors (MC:--ref-val grid 'errors))))
+                    (cons 'warning_counts (MC:--ref-error-counts (MC:--ref-val grid 'warnings)))) layouts)))
+    (setq summaries
+      (cons (list (cons 'file (MC:--ref-val item 'file))
+                  (cons 'objectdbx_available (MC:--ref-val item 'objectdbx_available))
+                  (cons 'layouts (reverse layouts))
+                  (cons 'extraction_status (MC:--ref-val item 'status))
+                  (cons 'candidate_record_count (length (MC:--ref-val item 'candidate_records)))
+                  (cons 'error_counts (MC:--ref-error-counts (MC:--ref-val item 'errors)))
+                  (cons 'extraction_verified (MC:--ref-val item 'extraction_verified))
+                  (cons 'confidential_production_authorized (MC:--ref-val item 'confidential_production_authorized))
+                  (cons 'integrity_verified (MC:--ref-val item 'integrity_verified))
+                  (cons 'reference_processing_allowed (MC:--ref-val item 'reference_processing_allowed))
+                  (cons 'reference_data_ready (MC:--ref-val item 'reference_data_ready))
+                  (cons 'conversion_ready (MC:--ref-val item 'conversion_ready))) summaries)))
+  (list (cons 'status (MC:--ref-val test-result 'status)) (cons 'files (reverse summaries))
+        (cons 'confidential_production_authorized (MC:--ref-val test-result 'confidential_production_authorized))
+        (cons 'integrity_verified (MC:--ref-val test-result 'integrity_verified))
+        (cons 'reference_processing_allowed (MC:--ref-val test-result 'reference_processing_allowed))
+        (cons 'reference_data_ready (MC:--ref-val test-result 'reference_data_ready))
+        (cons 'conversion_ready (MC:--ref-val test-result 'conversion_ready)))
 )
 
 (defun MC:--ref-work (doc name task / inspection)
@@ -3021,7 +3704,7 @@
   (foreach spec (MC:--dbx-files)
     (setq result (MC:reference-extract (car spec)))
     (setq results (cons (cons (cons 'file (car spec)) result) results))
-    (if (not (equal (MC:--ref-val result 'status) "ok"))
+    (if (not (member (MC:--ref-val result 'status) '("ok" "candidate")))
       (setq errors (cons (strcat (car spec) ": " (MC:--ref-val result 'status)) errors))))
   (cons (cons 'tests (reverse results))
         (MC:--assoc-set (MC:--dbx-result (if errors "diagnostic" "ok") nil) 'errors (reverse errors)))
@@ -4106,7 +4789,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M06 synthetic ObjectDBX")
+                            " - Stage 3.4 M07-R1 synthetic reference inspection")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -4222,5 +4905,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M06 synthetic ObjectDBX) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M07-R1 synthetic reference inspection) loaded. Command: MC")
 (princ)
