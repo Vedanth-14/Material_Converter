@@ -97,9 +97,14 @@ The default closed policy requires actual coverage on all four edges. A
 declared open left or right edge permits a virtual perimeter only if both
 full-width top and bottom horizontal lines terminate at the reviewed region
 X coordinate and no vertical line occupies that edge. Virtual edges are
-labeled region_derived_no_line_handle. Top and bottom always require actual
-coverage. An undeclared or partially present edge remains damaged. Clipping
-never creates a physical LINE. Unrelated entities outside the region are
+labeled region_derived_no_line_handle. Short physical segments on a declared
+open side are retained as physical_handles with their measured coverage.
+They may be supplemented by the reviewed virtual edge when both horizontal
+endpoint predicates pass. Top and bottom always require actual coverage.
+An undeclared or partially present edge under the closed policy remains
+damaged. An invalid open edge reports expected X, measured top and bottom
+endpoint X, and vertical coverage. Clipping never creates a physical LINE.
+Unrelated entities outside the region are
 ignored, while uncertain placement inside it remains an error.
 
 grid_title_row = include uses a region with the title row, requires

@@ -10,7 +10,7 @@
 ;;;   M04 Runtime settings validation and resolution
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
-;;;   M07-R1 Region selection, boundary topology, candidate records and summaries
+;;;   M07-R2-R1 Reviewed open-border topology and synthetic diagnostics
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -2676,7 +2676,7 @@
     result)
 )
 
-;;; M07-R1 separates raw inspection, unapproved region discovery, configured
+;;; M07-R2-R1 separates raw inspection, unapproved region discovery, configured
 ;;; topology and candidate extraction. Verified reference data remains blocked.
 ;;; Contract: Tests/Synthetic_Data/M07_Orthogonal_Grid_Contract.md.
 (defun MC:--ref-val (record key) (cdr (assoc key record)))
@@ -2694,7 +2694,7 @@
   (if (not bad) sorted)
 )
 
-;;; M07-R1 geometry uses WCS XY regions. Discovery is never extraction approval.
+;;; M07-R2-R1 geometry uses WCS XY regions. Discovery is never extraction approval.
 ;;; Each segment is (axis fixed-coordinate start end source-handles).
 (defun MC:--grid-region-p (region tolerance / ok value)
   (setq ok (and (MC:--proper-list-p region) (= (length region) 4)
@@ -2893,25 +2893,65 @@
   ok
 )
 
-(defun MC:--grid-open-edge-p (segments side xs ys tolerance / edge top bottom segment found-top found-bottom)
+(defun MC:--grid-open-edge-check (segments side xs ys tolerance
+                                  / edge top bottom segment top-end bottom-end top-full bottom-full observed)
   (setq edge (if (eq side 'left) (car xs) (last xs))
         top (car ys) bottom (last ys))
   (foreach segment segments
     (if (and (eq (car segment) 'h)
              (or (<= (abs (- (cadr segment) top)) tolerance)
                  (<= (abs (- (cadr segment) bottom)) tolerance)))
-      (if (and (<= (abs (- (if (eq side 'left) (nth 2 segment) (nth 3 segment)) edge)) tolerance)
-               (<= (nth 2 segment) (+ (car xs) tolerance))
-               (>= (nth 3 segment) (- (last xs) tolerance)))
+      (progn
+        (setq observed (if (eq side 'left) (nth 2 segment) (nth 3 segment)))
         (if (<= (abs (- (cadr segment) top)) tolerance)
-          (setq found-top T) (setq found-bottom T)))))
-  (and found-top found-bottom
-       (= 0 (MC:--grid-cover segments 'v edge bottom top tolerance)))
+          (progn
+            (setq top-end observed)
+            (if (and (<= (abs (- observed edge)) tolerance)
+                     (<= (nth 2 segment) (+ (car xs) tolerance))
+                     (>= (nth 3 segment) (- (last xs) tolerance)))
+              (setq top-full T)))
+          (progn
+            (setq bottom-end observed)
+            (if (and (<= (abs (- observed edge)) tolerance)
+                     (<= (nth 2 segment) (+ (car xs) tolerance))
+                     (>= (nth 3 segment) (- (last xs) tolerance)))
+              (setq bottom-full T)))))))
+  ;; A partial physical side may be supplemented by a declared virtual edge.
+  ;; It remains separately recorded as LINE provenance. Internal dividers
+  ;; still require complete coverage and are never repaired by this policy.
+  (list (cons 'valid (and top-full bottom-full))
+        (cons 'side side) (cons 'expected edge) (cons 'top_measured top-end)
+        (cons 'bottom_measured bottom-end)
+        (cons 'vertical_coverage (MC:--grid-cover segments 'v edge bottom top tolerance)))
+)
+
+(defun MC:--grid-edge-error (evidence / measured)
+  (strcat "invalid_virtual_" (vl-symbol-name (MC:--ref-val evidence 'side))
+          "_boundary: expected_x="
+          (rtos (MC:--ref-val evidence 'expected) 2 6)
+          " top_endpoint_x="
+          (if (numberp (setq measured (MC:--ref-val evidence 'top_measured)))
+            (rtos measured 2 6) "missing")
+          " bottom_endpoint_x="
+          (if (numberp (setq measured (MC:--ref-val evidence 'bottom_measured)))
+            (rtos measured 2 6) "missing")
+          " vertical_coverage="
+          (itoa (MC:--ref-val evidence 'vertical_coverage)))
+)
+
+(defun MC:--grid-edge-handles (segments edge low high tolerance / segment handles)
+  (foreach segment segments
+    (if (and (eq (car segment) 'v)
+             (<= (abs (- (cadr segment) edge)) tolerance)
+             (< (nth 2 segment) (- high tolerance))
+             (> (nth 3 segment) (+ low tolerance)))
+      (setq handles (append handles (nth 4 segment)))))
+  handles
 )
 
 (defun MC:--grid-topology (prep spans tolerance perimeter / xs ys segments nr nc groups r c id cover errors
                           component rr cc r0 r1 c0 c1 span cells declared merged boundary-count segment
-                          open-left open-right virtual)
+                          open-left open-right virtual left-evidence right-evidence)
   (setq xs (MC:--ref-val prep 'x_boundaries) ys (MC:--ref-val prep 'y_boundaries)
         segments (MC:--ref-val prep 'segments) nr (1- (length ys)) nc (1- (length xs)))
   (setq open-left (member perimeter '("open_left" "open_both"))
@@ -2921,10 +2961,16 @@
           (not (MC:--grid-spans-p spans)))
     (setq errors (list "invalid_topology_dimensions_or_spans"))
     (progn
-      (if (and open-left (not (MC:--grid-open-edge-p segments 'left xs ys tolerance)))
-        (setq errors (cons "invalid_virtual_left_boundary" errors)))
-      (if (and open-right (not (MC:--grid-open-edge-p segments 'right xs ys tolerance)))
-        (setq errors (cons "invalid_virtual_right_boundary" errors)))
+      (if open-left
+        (progn
+          (setq left-evidence (MC:--grid-open-edge-check segments 'left xs ys tolerance))
+          (if (not (MC:--ref-val left-evidence 'valid))
+            (setq errors (cons (MC:--grid-edge-error left-evidence) errors)))))
+      (if open-right
+        (progn
+          (setq right-evidence (MC:--grid-open-edge-check segments 'right xs ys tolerance))
+          (if (not (MC:--ref-val right-evidence 'valid))
+            (setq errors (cons (MC:--grid-edge-error right-evidence) errors)))))
       (setq r 0)
       (repeat nr
         (setq c 0)
@@ -2937,14 +2983,16 @@
           (setq cover (MC:--grid-cover segments 'v (nth c xs) (nth (1+ r) ys) (nth r ys) tolerance))
           (cond
             ((or (= c 0) (= c nc))
-             (if (and (= cover 0)
+             (if (and (/= cover 1)
                       (or (and (= c 0) open-left) (and (= c nc) open-right))
-                      (null (if (= c 0)
-                              (member "invalid_virtual_left_boundary" errors)
-                              (member "invalid_virtual_right_boundary" errors))))
+                      (MC:--ref-val (if (= c 0) left-evidence right-evidence) 'valid))
                (setq virtual (cons (list (if (= c 0) 'left 'right) (1+ r)
                                          (nth c xs) (nth (1+ r) ys) (nth r ys)
-                                         'region_derived_no_line_handle) virtual))
+                                         'region_derived_no_line_handle
+                                         (cons 'physical_coverage cover)
+                                         (cons 'physical_handles
+                                           (MC:--grid-edge-handles segments (nth c xs)
+                                                                  (nth (1+ r) ys) (nth r ys) tolerance))) virtual))
                (if (/= cover 1) (setq errors (cons "damaged_outer_boundary" errors)))))
             ((= cover -1) (setq errors (cons "partial_internal_boundary" errors)))
             ((= cover 0) (setq groups (MC:--grid-union groups (+ (* r nc) (1- c)) (+ (* r nc) c)))))
@@ -3185,8 +3233,9 @@
   (foreach group (MC:--ref-val inspection 'layouts)
     (if (equal layout (MC:--ref-val group 'layout)) (setq selected (cons group selected))))
   (if (= (length selected) 1)
-    (MC:--grid-build-policy (MC:--ref-val (car selected) 'entities)
-                            region tolerance nil "single" perimeter)
+    (cons (cons 'layout layout)
+          (MC:--grid-build-policy (MC:--ref-val (car selected) 'entities)
+                                  region tolerance nil "single" perimeter))
     (list (cons 'status "invalid_layout") (cons 'errors (list "require_one_explicit_layout"))
           (cons 'verified nil)))
 )
@@ -3864,7 +3913,12 @@
             (setq blank-groups (cons (list row (1+ item)) blank-groups)))
           (setq item (1+ item)))
         (setq row (1+ row)))))
-  (setq errors (append (MC:--ref-val grid 'errors) (MC:--ref-val stored 'errors)))
+  ;; Extraction copies reconstruction errors into the stored result. Count
+  ;; that copied list once while retaining repeated cell diagnostics in grid.
+  (setq errors (MC:--ref-val grid 'errors))
+  (foreach item (MC:--ref-val stored 'errors)
+    (if (not (member item (MC:--ref-val grid 'errors)))
+      (setq errors (append errors (list item)))))
   (foreach item errors
     (if (and (MC:--str-p item)
              (or (vl-string-search "conflict" item) (vl-string-search "overlap" item)
@@ -5013,7 +5067,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M07-R1 synthetic reference inspection")
+                            " - Stage 3.4 M07-R2-R1 synthetic reference inspection")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5129,5 +5183,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M07-R1 synthetic reference inspection) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M07-R2-R1 synthetic reference inspection) loaded. Command: MC")
 (princ)
