@@ -145,7 +145,21 @@ extra_cert = CERT
 
 The exact existing source-set identifier must replace the placeholder.
 Header row, data rows and all column indices require review against the drawing.
-Merged or ambiguous mapped header cells are rejected.
+Only `extra_item` may map a merged header. Declare its exact horizontal span in
+`grid_merges`, map its leftmost column, and match the raw header exactly. The
+span must occupy only the header row and contain no other mapped column.
+Every ITEM subcell in that width and the anchored material's row range
+contributes once, including its span, raw fragments, handles and text entities.
+An ITEM cell extending into another record's range blocks extraction.
+
+For the reported EN geometry the proposed index lists for `extra_item`,
+`designation` and `extra_cert` are respectively `1,5`, `3,8`, `4,9`.
+For the ASTM-named geometry they are `1,5`, `3,7`, `4,8`.
+Both use exact headers `ITEM`, `MATERIAL`, `CERT.`. Review all spans
+independently. In a separately reviewed synthetic inspection schema omit
+both the fictional cross_ref column and the entire `[join:syn_en_to_astm]`
+section. M03 checks field references even in disabled joins. Keep the
+inspection schema test_only and retain the original fictional matching fixtures.
 
 fictional_test retains the documented TEST-EN-/TEST-ASTM- identity restriction.
 raw_candidate explicitly permits preserving other raw designation strings as

@@ -10,7 +10,7 @@
 ;;;   M04 Runtime settings validation and resolution
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
-;;;   M07-R2-R2 Tolerance-aware region clipping and open-border diagnostics
+;;;   M07-R3 Merged ITEM headers and source-cell observations
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -3084,9 +3084,9 @@
 )
 
 (defun MC:--grid-populate (cells texts plane tolerance policy / entity text box anchor rot normal hits cell bound
-                          errors warnings populated fragments ordered index order values value previous raw conflict)
+                          errors warnings populated fragments ordered index order values value previous raw conflict nearby details prior)
   (foreach entity texts
-    (setq text (MC:--ref-val entity 'raw_text) box (MC:--ref-val entity 'bounds)
+    (setq prior errors nearby nil text (MC:--ref-val entity 'raw_text) box (MC:--ref-val entity 'bounds)
           anchor (MC:--grid-text-anchor entity) rot (MC:--ref-val entity 'rotation)
           normal (MC:--ref-val entity 'normal) hits nil)
     (cond
@@ -3111,7 +3111,16 @@
            (setq hits (cons (MC:--ref-val cell 'span) hits))))
        (if (= (length hits) 1)
          (setq fragments (cons (list (car hits) entity) fragments))
-         (setq errors (cons "text_crosses_boundary_or_uncertain_association" errors))))))
+         (setq errors (cons "text_crosses_boundary_or_uncertain_association" errors)))))
+    (if (not (eq prior errors))
+      (progn
+        (if (MC:--grid-box-p box)
+          (foreach cell cells
+            (if (MC:--grid-overlap (MC:--grid-flat-box box) (MC:--ref-val cell 'bounds) tolerance)
+              (setq nearby (cons (MC:--ref-val cell 'span) nearby)))))
+        (setq details (cons (list (cons 'reason (car errors)) (cons 'handle (MC:--ref-val entity 'handle))
+                                  (cons 'raw_text text) (cons 'bounds box)
+                                  (cons 'nearby_spans (reverse nearby))) details)))))
   (foreach cell cells
     (setq hits nil values nil raw nil conflict nil)
     (foreach entity fragments
@@ -3141,7 +3150,7 @@
     (setq populated (cons (append cell (list (cons 'raw_text raw) (cons 'texts hits)
                                              (cons 'raw_fragments (mapcar '(lambda (x) (MC:--ref-val x 'raw_text)) hits))))
                           populated)))
-  (list (cons 'cells (reverse populated)) (cons 'errors (reverse errors)) (cons 'warnings (reverse warnings)))
+  (list (cons 'unassociated_text (reverse details)) (cons 'cells (reverse populated)) (cons 'errors (reverse errors)) (cons 'warnings (reverse warnings)))
 )
 
 (defun MC:--grid-build (entities region tolerance spans policy)
@@ -3163,6 +3172,7 @@
         (cons 'region region) (cons 'tolerance tolerance)
         (cons 'rows (MC:--ref-val topology 'rows)) (cons 'columns (MC:--ref-val topology 'columns))
         (cons 'cells (MC:--ref-val population 'cells))
+        (cons 'unassociated_text (MC:--ref-val population 'unassociated_text))
         (cons 'perimeter_policy perimeter)
         (cons 'actual_edges (MC:--ref-val topology 'actual_edges))
         (cons 'virtual_edges (MC:--ref-val topology 'virtual_edges))
@@ -3403,27 +3413,34 @@
   (if (= (length found) 1) (car found))
 )
 
-(defun MC:--grid-group-empty-p (cells mapping row group / kv cell empty)
+(defun MC:--grid-field-end (cells header field column / cell)
+  (setq cell (MC:--grid-cell-at cells header column))
+  (if (and (equal field "extra_item") (MC:--ref-val cell 'merge_approved)
+           (= column (MC:--ref-val cell 'column))
+           (= header (MC:--ref-val cell 'row)) (= header (MC:--ref-val cell 'row_end)))
+    (MC:--ref-val cell 'column_end) column))
+
+(defun MC:--grid-group-empty-p (cells mapping row group header / kv cell empty col last-col)
   (setq empty T)
   (foreach kv mapping
-    (setq cell (MC:--grid-cell-at cells row (nth group (cdr kv))))
-    (if (and cell (MC:--str-p (MC:--ref-val cell 'raw_text))
-             (/= (MC:--trim (MC:--ref-val cell 'raw_text)) ""))
-      (setq empty nil)))
+    (setq col (nth group (cdr kv)) last-col (MC:--grid-field-end cells header (car kv) col))
+    (while (<= col last-col)
+      (setq cell (MC:--grid-cell-at cells row col) col (1+ col))
+      (if (MC:--ref-val cell 'texts) (setq empty nil))))
   empty
 )
 
-(defun MC:--grid-row-empty-p (cells mapping row count / group empty)
+(defun MC:--grid-row-empty-p (cells mapping row count header / group empty)
   (setq group 0 empty T)
   (repeat count
-    (if (not (MC:--grid-group-empty-p cells mapping row group)) (setq empty nil))
+    (if (not (MC:--grid-group-empty-p cells mapping row group header)) (setq empty nil))
     (setq group (1+ group)))
   empty
 )
 
 (defun MC:--grid-records (grid config filename / cells mapping count end start header errors warnings kv cols column cell expected
                            r group material designation prefix records observations values rr seen other
-                           fields key entry row-end material-col group-columns col)
+                           fields key entry row-end material-col group-columns col last-col anchor mapped)
   (setq cells (MC:--ref-val grid 'cells) mapping (MC:--ref-val config 'mapping)
         count (MC:--ref-val config 'group_count) header (MC:--ref-val config 'header)
         start (MC:--ref-val config 'data_start) end (MC:--ref-val config 'data_end)
@@ -3445,10 +3462,18 @@
         (setq expected (cadr (assoc (car kv) (MC:--ref-val config 'headers))))
         (foreach column (cdr kv)
           (setq cell (MC:--grid-cell-at cells header column))
-          (if (not (and cell (not (MC:--ref-val cell 'merged))
+          (if (not (and cell (or (not (MC:--ref-val cell 'merged))
+                        (and (> (MC:--grid-field-end cells header (car kv) column) column)
+                             (member (MC:--ref-val cell 'span) (MC:--ref-val config 'spans))
+                             (equal (MC:--ref-val cell 'raw_text) expected)))
                         (MC:--str-p (MC:--ref-val cell 'raw_text))
                         (equal (MC:--trim (MC:--ref-val cell 'raw_text)) expected)))
-            (setq errors (cons "schema_mismatch_header_or_column" errors)))))
+            (setq errors (cons "schema_mismatch_header_or_column" errors)))
+          (setq last-col (MC:--grid-field-end cells header (car kv) column))
+          (foreach mapped mapping
+            (foreach col (cdr mapped)
+              (if (and (> col column) (<= col last-col))
+                (setq errors (cons "item_header_overlaps_mapped_column" errors)))))))
       (if (null errors)
         (progn
           (setq r start prefix (strcat "TEST-" (MC:--ref-val config 'schema_side) "-"))
@@ -3459,9 +3484,9 @@
                     material (MC:--grid-cell-at cells r material-col)
                     designation (MC:--ref-val material 'raw_text))
               (cond
-                ((and (MC:--grid-row-empty-p cells mapping r count)
+                ((and (MC:--grid-row-empty-p cells mapping r count header)
                       (equal (MC:--ref-val config 'blank_policy) "skip")) nil)
-                ((and (MC:--grid-group-empty-p cells mapping r group)
+                ((and (MC:--grid-group-empty-p cells mapping r group header)
                       (equal (MC:--ref-val config 'group_policy) "skip")) nil)
                 ((not (and (MC:--str-p designation) (/= (MC:--trim designation) "")))
                  (setq errors (cons "empty_material_cell" errors)))
@@ -3478,9 +3503,16 @@
                 ((= r (MC:--ref-val material 'row))
                  (setq observations nil)
                  (foreach kv mapping
-                   (setq column (nth group (cdr kv)) values nil seen nil rr r)
+                   (setq anchor (nth group (cdr kv)) last-col (MC:--grid-field-end cells header (car kv) anchor)
+                         values nil seen nil rr r)
                    (while (<= rr (MC:--ref-val material 'row_end))
-                     (setq cell (MC:--grid-cell-at cells rr column))
+                     (setq column anchor)
+                     (while (<= column last-col)
+                       (setq cell (MC:--grid-cell-at cells rr column))
+                       (if (and cell (equal (car kv) "extra_item")
+                                (or (< (MC:--ref-val cell 'column) anchor) (> (MC:--ref-val cell 'column_end) last-col)
+                                    (< (MC:--ref-val cell 'row) r) (> (MC:--ref-val cell 'row_end) (MC:--ref-val material 'row_end))))
+                         (setq errors (cons "item_span_crosses_record_range" errors)))
                      (if (null cell) (setq errors (cons "unresolved_mapped_cell" errors))
                        (progn
                          (if (and (not (equal (car kv) "designation"))
@@ -3491,8 +3523,10 @@
                              (setq values (cons (list (cons 'span (MC:--ref-val cell 'span))
                                                       (cons 'raw_text (MC:--ref-val cell 'raw_text))
                                                       (cons 'raw_fragments (MC:--ref-val cell 'raw_fragments))
+                                                      (cons 'texts (MC:--ref-val cell 'texts))
                                                       (cons 'handles (mapcar '(lambda (x) (MC:--ref-val x 'handle)) (MC:--ref-val cell 'texts)))) values))
                              (setq seen (cons (MC:--ref-val cell 'span) seen))))))
+                       (setq column (1+ column)))
                      (setq rr (1+ rr)))
                    (setq observations (cons (cons (car kv) (reverse values)) observations)))
                  (foreach other (cdr (assoc "designation" mapping))
@@ -3914,11 +3948,11 @@
     (progn
       (setq row 1)
       (repeat (MC:--ref-val grid 'rows)
-        (if (MC:--grid-row-empty-p cells (MC:--ref-val config 'mapping) row count)
+        (if (MC:--grid-row-empty-p cells (MC:--ref-val config 'mapping) row count (MC:--ref-val config 'header))
           (setq blank-rows (cons row blank-rows)))
         (setq item 0)
         (repeat count
-          (if (MC:--grid-group-empty-p cells (MC:--ref-val config 'mapping) row item)
+          (if (MC:--grid-group-empty-p cells (MC:--ref-val config 'mapping) row item (MC:--ref-val config 'header))
             (setq blank-groups (cons (list row (1+ item)) blank-groups)))
           (setq item (1+ item)))
         (setq row (1+ row)))))
@@ -3957,6 +3991,7 @@
         (cons 'configured_header_row (MC:--ref-val config 'header))
         (cons 'candidate_merge_spans (MC:--ref-val grid 'candidate_merge_spans))
         (cons 'cell_observations (reverse observations))
+        (cons 'unassociated_text (MC:--ref-val grid 'unassociated_text))
         (cons 'blank_rows (reverse blank-rows))
         (cons 'blank_groups (reverse blank-groups))
         (cons 'conflicting_text_categories (reverse conflicts))
@@ -5076,7 +5111,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M07-R2-R2 synthetic reference inspection")
+                            " - Stage 3.4 M07-R3 synthetic reference inspection")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5192,5 +5227,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M07-R2-R2 synthetic reference inspection) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M07-R3 synthetic reference inspection) loaded. Command: MC")
 (princ)
