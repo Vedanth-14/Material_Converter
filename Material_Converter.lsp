@@ -2,7 +2,7 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M07 foundation and synthetic reference inspection.
+;;; STAGE 3.4 - M00-M08 foundation and synthetic reference inspection.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
@@ -11,6 +11,8 @@
 ;;;   M05 SHA-256 and synthetic integrity verification
 ;;;   M06 Disposable ObjectDBX access to two synthetic test drawings
 ;;;   M07-R5-R1 Merged ITEM headers and source-cell observations
+;;;
+;;;   M08 Comparison normalization and direction-aware synthetic AUTO matching
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -30,8 +32,8 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   production reference access, matching
-;;;   (M08/M09), classification (M10), drawing scanning (M11), planning
+;;;   production reference access, manual pairing
+;;;   (M09), classification (M10), drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
 ;;;   M06 opens only digest-checked synthetic inputs. Production reference
@@ -4181,6 +4183,210 @@
         (MC:--assoc-set (MC:--dbx-result (if errors "diagnostic" "ok") nil) 'errors (reverse errors)))
 )
 
+;;; M08 - in-memory synthetic comparison. No session mutation or I/O.
+(defun MC:--m08-settings (/ key section entry result ok)
+  (setq ok (MC:--binary-ready-p MC:*session*))
+  (foreach key '("uppercase" "trim" "collapse_whitespace" "unify_separators" "fullwidth_to_ascii"
+                 "boundary_aware" "longest_match_first" "require_unique_counterpart")
+    (setq section (if (member key '("boundary_aware" "longest_match_first" "require_unique_counterpart"))
+                    "matching/" "normalization/")
+          entry (MC:--settings-get MC:*session* (strcat section key)))
+    (if (not (and (member (MC:--ref-val entry 'status) '("ok" "warning"))
+                  (member (MC:--ref-val entry 'value) '("on" "off")))) (setq ok nil))
+    (setq result (cons (cons key (equal (MC:--ref-val entry 'value) "on")) result)))
+  (if (and ok (MC:--ref-val result "require_unique_counterpart")) result))
+
+(defun MC:--m08-key (raw opts / code out space prev invalid)
+  (if (MC:--str-p raw)
+    (progn
+      (foreach code (vl-string->list raw)
+        (if (MC:--ref-val opts "fullwidth_to_ascii")
+          (cond ((= code 12288) (setq code 32))
+                ((and (>= code 65281) (<= code 65374)) (setq code (- code 65248)))))
+        ;; Only typographical hyphens. Keep slash, plus, dot and grade suffixes.
+        (if (and (MC:--ref-val opts "unify_separators") (member code '(8208 8209))) (setq code 45))
+        (setq space (member code '(9 10 13 32)))
+        (if (and (< code 32) (not space)) (setq invalid T))
+        (if (not (and space prev (MC:--ref-val opts "collapse_whitespace")))
+          (setq out (cons (if (and space (MC:--ref-val opts "collapse_whitespace")) 32 code) out)))
+        (setq prev space))
+      (if (and out (not invalid))
+        (progn
+          (setq out (vl-list->string (reverse out)))
+          (if (MC:--ref-val opts "trim") (setq out (MC:--trim out)))
+          (if (not (member (MC:--trim out) '("" "-")))
+            (if (MC:--ref-val opts "uppercase") (strcase out) out)))))))
+
+(defun MC:--m08-normalize (record opts / values path observations val)
+  (setq values (if (assoc 'raw_material_observations record) (MC:--ref-val record 'raw_material_observations)
+                 (list (MC:--ref-val record 'raw_designation))))
+  (if (not (MC:--proper-list-p values)) (setq values (list nil)))
+  (foreach val values
+    (setq observations (cons (list (cons 'raw val) (cons 'key (MC:--m08-key val opts))) observations)))
+  (if (MC:--string-list-p (MC:--ref-val record 'component_path))
+    (foreach val (MC:--ref-val record 'component_path) (setq path (cons (MC:--m08-key val opts) path))))
+  (list (cons 'record record) (cons 'component_keys (reverse path)) (cons 'observations (reverse observations))))
+
+(defun MC:--m08-field (record field / cells)
+  (if (equal field "designation") (MC:--ref-val record 'raw_designation)
+    (progn
+      (setq cells (MC:--ref-val (MC:--ref-val record 'field_observations) field))
+      (if (and (= (length cells) 1) (= (length (MC:--ref-val (car cells) 'raw_fragments)) 1))
+        (car (MC:--ref-val (car cells) 'raw_fragments))))))
+
+(defun MC:--m08-eligible (norm sets side / rec spec obs)
+  (setq rec (MC:--ref-val norm 'record) spec (assoc (MC:--ref-val rec 'source_set_id) sets)
+        obs (MC:--ref-val norm 'observations))
+  (and (eq (MC:--ref-val rec 'verified) T) (cadddr spec)
+       (equal side (cadr spec)) (equal side (MC:--ref-val rec 'side))
+       (member (caddr spec) '("carbon" "stainless")) (equal (caddr spec) (MC:--ref-val rec 'material_class))
+       (= (length obs) 1) (MC:--ref-val (car obs) 'key)
+       (equal (MC:--ref-val (car obs) 'raw) (MC:--ref-val rec 'raw_designation))))
+
+(defun MC:--m08-match (src pool sets joins sides opts / rec sid join fset tset ff tf swap key dst dr evidence
+                          errors dup status applicable target-key src-key selected other conflicts missing)
+  (setq rec (MC:--ref-val src 'record) sid (MC:--ref-val rec 'source_set_id)
+        src-key (MC:--ref-val (car (MC:--ref-val src 'observations)) 'key))
+  (if (not (MC:--m08-eligible src sets (car sides)))
+    (setq errors (list "unverified_or_ineligible_source"))
+    (progn
+      (foreach dst pool
+        (if (and (MC:--m08-eligible dst sets (car sides))
+                 (equal sid (MC:--ref-val (MC:--ref-val dst 'record) 'source_set_id))
+                 (equal src-key (MC:--ref-val (car (MC:--ref-val dst 'observations)) 'key)))
+          (setq dup (cons dst dup))))
+      (foreach join joins
+        (setq fset (MC:--lower (MC:--trim (MC:--sect-val join "from_set")))
+              tset (MC:--lower (MC:--trim (MC:--sect-val join "to_set")))
+              ff (MC:--sect-val join "from_field") tf (MC:--sect-val join "to_field"))
+        (if (equal sid tset)
+          (setq swap fset fset tset tset swap swap ff ff tf tf swap))
+        (if (and (equal sid fset) (equal (cadr (assoc tset sets)) (cadr sides)))
+          (progn
+            (setq applicable T key (MC:--m08-key (MC:--m08-field rec ff) opts))
+            (if (null key) (setq errors (cons "missing_source_join_field" errors))
+              (foreach dst pool
+                (setq dr (MC:--ref-val dst 'record))
+                (if (and (equal tset (MC:--ref-val dr 'source_set_id))
+                         (MC:--m08-eligible dst sets (cadr sides))
+                         (equal (MC:--ref-val dr 'material_class) (MC:--ref-val rec 'material_class)))
+                  (progn
+                    (setq target-key (MC:--m08-key (MC:--m08-field dr tf) opts))
+                    (if (null target-key) (setq missing T))
+                    (if (equal key target-key)
+                      (setq evidence (cons (list (cons 'counterpart dst) (cons 'join (MC:--ref-val join 'name))
+                                                 (cons 'source_field ff) (cons 'target_field tf)
+                                                 (cons 'comparison_key key)) evidence))))))))))
+      (if (null applicable) (setq errors (cons "no_configured_directional_join" errors)))))
+  ;; A join on another field can select one of two records bearing the same
+  ;; target designation. That identity remains ambiguous even with one field hit.
+  (if (= (length evidence) 1)
+    (progn
+      (setq selected (MC:--ref-val (car evidence) 'counterpart))
+      (foreach other pool
+        (if (and (MC:--m08-eligible other sets (cadr sides))
+                 (equal (MC:--ref-val (MC:--ref-val selected 'record) 'source_set_id)
+                        (MC:--ref-val (MC:--ref-val other 'record) 'source_set_id))
+                 (equal (MC:--ref-val (car (MC:--ref-val selected 'observations)) 'key)
+                        (MC:--ref-val (car (MC:--ref-val other 'observations)) 'key)))
+          (setq conflicts (cons other conflicts))))))
+  (if (and missing (null evidence)) (setq errors (cons "missing_target_join_field" errors)))
+  (setq status (cond ((or (> (length evidence) 1) (> (length dup) 1) (> (length conflicts) 1)) "AMBIGUOUS")
+                     ((and evidence (null errors)) "AUTO") (T "UNMATCHED")))
+  (list (cons 'source src) (cons 'status status)
+        (cons 'duplicate_sources (if (> (length dup) 1) (reverse dup)))
+        (cons 'duplicate_targets (if (> (length conflicts) 1) (reverse conflicts))) (cons 'evidence (reverse evidence))
+        (cons 'diagnostics (cond ((equal status "AMBIGUOUS") (cons "duplicate_or_conflicting_evidence" errors))
+                                 (errors (reverse errors)) ((null evidence) '("no_eligible_counterpart"))))))
+
+(defun MC:--m08-run (records schema direction opts / sides sets sections joins s id norms n rows errors)
+  (setq sides (cdr (assoc direction '(("EN_TO_ASTM" "EN" "ASTM") ("EN_TO_ASME" "EN" "ASME")
+                                      ("ASTM_TO_EN" "ASTM" "EN") ("ASME_TO_EN" "ASME" "EN"))))
+        sections (MC:--ref-val schema 'sections))
+  (if (not (and opts sides (MC:--proper-list-p records))) (setq errors '("invalid_settings_direction_or_records")))
+  (if schema
+    (progn
+      (if (not (and (equal (MC:--ref-val schema 'status) "ok")
+                    (equal (MC:--sect-val (MC:--sect-find sections "meta") "data_class") "synthetic")
+                    (equal (MC:--sect-val (MC:--sect-find sections "meta") "status") "test_only")))
+        (setq errors (cons "invalid_synthetic_schema" errors)))
+      (foreach s (MC:--sect-prefixed sections "reference_set:")
+        (setq id (substr (MC:--ref-val s 'name) 15))
+        (if (assoc id sets) (setq errors (cons "duplicate_reference_set" errors)))
+        (setq sets (cons (list id (MC:--sect-val s "side") (MC:--sect-val s "material_class")
+                              (equal (MC:--sect-val s "enabled") "on")) sets)))
+      (foreach s (MC:--sect-prefixed sections "join:")
+        (setq errors (append errors (MC:--schema-join-errors s (substr (MC:--ref-val s 'name) 6) sets sections)))
+        (if (equal (MC:--sect-val s "enabled") "on") (setq joins (cons s joins))))))
+  (if (null errors)
+    (progn
+      (foreach n records (setq norms (cons (MC:--m08-normalize n opts) norms)))
+      (setq norms (reverse norms) joins (reverse joins))
+      (foreach n norms
+        (if (or (null (MC:--ref-val (MC:--ref-val n 'record) 'side))
+                (equal (car sides) (MC:--ref-val (MC:--ref-val n 'record) 'side)))
+          (setq rows (cons (MC:--m08-match n norms sets joins sides opts) rows))))))
+  (list (cons 'status (if errors "error" "ok")) (cons 'direction direction)
+        (cons 'normalized_records norms) (cons 'matches (reverse rows)) (cons 'errors errors)
+        (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil) (cons 'conversion_ready nil)))
+
+;;; schema is the caller's validated, parsed synthetic schema; nil means no joins.
+(defun MC:automatic-match (records schema direction / result)
+  (setq result (vl-catch-all-apply 'MC:--m08-run (list records schema direction (MC:--m08-settings))))
+  (if (vl-catch-all-error-p result)
+    (list (cons 'status "error") (cons 'errors (list (MC:--exception-message "M08" result)))
+          (cons 'conversion_ready nil)) result))
+
+;;; Text discovery is separate from whole-field equality. Return offsets in normalized
+;;; text; longest-first suppresses shorter keys at the same start, never selects a grade.
+(defun MC:--m08-word (ch / n)
+  (and (/= ch "") (setq n (ascii ch))
+       (or (and (>= n 48) (<= n 57)) (and (>= n 65) (<= n 90))
+           (and (>= n 97) (<= n 122)) (= n 95) (> n 127))))
+
+(defun MC:--m08-find (raw keys opts / txt pos key size best hits here)
+  (setq txt (MC:--m08-key raw opts) pos 1)
+  (if txt
+    (repeat (strlen txt)
+      (setq here nil best 0)
+      (foreach key keys
+        (setq key (MC:--m08-key key opts))
+        (if (and key (equal key (substr txt pos (strlen key)))
+                 (or (not (MC:--ref-val opts "boundary_aware"))
+                     (and (or (= pos 1) (not (MC:--m08-word (substr txt (1- pos) 1))))
+                          (not (MC:--m08-word (substr txt (+ pos (strlen key)) 1))))))
+          (progn
+            (setq size (strlen key))
+            (if (and (MC:--ref-val opts "longest_match_first") (> size best)) (setq here nil))
+            (if (or (not (MC:--ref-val opts "longest_match_first")) (>= size best))
+              (setq here (cons (list pos key) here)))
+            (setq best (max best size)))))
+      (setq hits (append hits (reverse here)) pos (1+ pos))))
+  hits)
+
+(defun MC:comparison-occurrences (raw keys / opts)
+  (if (and (setq opts (MC:--m08-settings)) (MC:--string-list-p keys)) (MC:--m08-find raw keys opts)))
+
+;;; Compact evaluation of an existing M07 run. No drawing access or rehashing.
+(defun MC:comparison-summary (stored / file records run norm total auto row)
+  (foreach file (MC:--ref-val stored 'tests)
+    (setq records (append records (MC:--ref-val file 'candidate_records))))
+  (setq run (MC:automatic-match records nil (MC:--ref-val (MC:--settings-get MC:*session* "conversion/default_direction") 'value))
+        total 0 auto 0)
+  (foreach norm (MC:--ref-val run 'normalized_records)
+    (setq total (+ total (length (MC:--ref-val norm 'observations)))))
+  (foreach row (MC:--ref-val run 'matches)
+    (if (equal (MC:--ref-val row 'status) "AUTO") (setq auto (1+ auto))))
+  (list (cons 'status (if (and (equal (MC:--ref-val stored 'status) "ok")
+                               (MC:--ref-val stored 'tests)) (MC:--ref-val run 'status) "error"))
+        (cons 'candidates (length records)) (cons 'observations total)
+        (cons 'automatic auto)
+        (cons 'errors (append (MC:--ref-val run 'errors)
+                        (if (not (and (equal (MC:--ref-val stored 'status) "ok") (MC:--ref-val stored 'tests)))
+                          '("missing_or_failed_M07_result"))))
+        (cons 'conversion_ready nil)))
+
 (defun MC:objectdbx-self-test ( / item result cases failures)
   (foreach item (MC:--dbx-files)
     (setq result (MC:objectdbx-synthetic-open (car item)))
@@ -5260,7 +5466,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M07-R5-R1 synthetic reference inspection")
+                            " - Stage 3.4 M08 synthetic comparison and automatic matching")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5376,5 +5582,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M07-R5-R1 synthetic reference inspection) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M08 synthetic comparison and automatic matching) loaded. Command: MC")
 (princ)

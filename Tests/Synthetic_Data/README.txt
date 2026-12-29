@@ -35,6 +35,31 @@ DESIGNATIONS USED
   TEST-ASTM-003 appears twice in the ASTM data -> duplicate key test
 
 RULES FOR SYNTHETIC FILES
+  M08 in-memory interfaces (implementation contract):
+  - (MC:automatic-match records schema direction) requires an initialized
+    synthetic session and uses its eight effective M04 comparison settings.
+    Supply M07-shaped source and counterpart records together, and the parsed,
+    validated synthetic schema for those records. nil schema means no joins.
+    For fictional positive tests explicitly supply verified, individually
+    identified records. Never mark inspection records verified to obtain AUTO.
+  - normalized_records preserves each input record, its ordered component_keys,
+    and a raw/key pair for each material observation. Blank or unsupported
+    values have nil keys. Typography normalization maps fullwidth ASCII forms
+    and ideographic space when enabled. Separator unification maps Unicode
+    hyphen and nonbreaking hyphen to ASCII hyphen. Compound punctuation stays.
+    Fullwidth processing requires a Unicode-capable AutoLISP runtime.
+  - matches contains source-side and unidentified records. A single-valued
+    designation and configured join fields must agree by whole-key equality.
+    Reverse directions exchange join endpoints. Evidence includes the original
+    counterpart, both field names, the join ID and comparison key. Duplicate
+    evidence remains ambiguous. AUTO is a synthetic result only.
+  - (MC:comparison-occurrences raw keys) locates text for inspection. Results
+    are (one-based normalized position, normalized key) pairs. Boundary checks
+    exclude adjacent word characters; longest-first retains maximal keys at a
+    shared start. These occurrences never supply counterpart evidence.
+  - (MC:comparison-summary stored-M07-self-test-result) counts records,
+    observations and AUTO results without reading the drawings again.
+
   - Every file must declare  data_class = synthetic  in its [meta] section.
   - Same format version and same field names as production files
     (format_version = 1). Only the data values differ.
