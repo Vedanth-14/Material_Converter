@@ -2,7 +2,7 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M09 foundation and synthetic reference inspection.
+;;; STAGE 3.4 - M00-M10 foundation and synthetic reference inspection.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
@@ -15,6 +15,8 @@
 ;;;   M08 Comparison normalization and direction-aware synthetic AUTO matching
 ;;;
 ;;;   M09 Synthetic manual pair validation and evidence merge
+;;;
+;;;   M10 In-memory component rule classification
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -34,7 +36,7 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   production reference access, classification (M10), drawing scanning (M11), planning
+;;;   production reference access, drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
 ;;;   M06 opens only digest-checked synthetic inputs. Production reference
@@ -4603,6 +4605,170 @@
     (setq cases (cons (MC:--m09-test-case tag) cases)))
   (reverse cases))
 
+;;; M10: classification of supplied observations. No object discovery or I/O.
+;;; Glob matching is anchored; only * and ? have special meaning.
+(defun MC:--m10-glob (value pattern / i j n m star retry ok ch)
+  (setq i 1 j 1 n (strlen value) m (strlen pattern) ok T)
+  (while (and ok (<= i n))
+    (setq ch (substr pattern j 1))
+    (cond ((equal ch "*") (setq star j retry i j (1+ j)))
+          ((or (equal ch "?") (equal ch (substr value i 1))) (setq i (1+ i) j (1+ j)))
+          (star (setq retry (1+ retry) i retry j (1+ star)))
+          (T (setq ok nil))))
+  (while (and (<= j m) (equal (substr pattern j 1) "*")) (setq j (1+ j)))
+  (and ok (> j m)))
+
+(defun MC:--m10-test-pattern (value pattern mode / v p)
+  (setq v (strcase value) p (strcase pattern))
+  (cond ((equal mode "exact") (equal v p))
+        ((equal mode "prefix") (equal (substr v 1 (strlen p)) p))
+        ((equal mode "contains") (numberp (vl-string-search p v)))
+        ((equal mode "wildcard") (MC:--m10-glob v p))))
+
+;;; String-keyed input maps are single-valued, with case-insensitive keys.
+(defun MC:--m10-map-ok (entries / ok entry keys key)
+  (setq ok (MC:--proper-list-p entries))
+  (if ok
+    (foreach entry entries
+      (if (and (not (atom entry)) (MC:--str-p (car entry)) (MC:--str-p (cdr entry))
+               (/= (MC:--trim (car entry)) "") (not (member (setq key (strcase (car entry))) keys)))
+        (setq keys (cons key keys)) (setq ok nil))))
+  ok)
+
+(defun MC:--m10-get (entries key / entry value)
+  (foreach entry entries
+    (if (equal (strcase key) (strcase (car entry))) (setq value (cdr entry))))
+  value)
+
+(defun MC:--m10-hit (obs rule aliases schema / source field value category pattern mode alias keywords matched sid sections)
+  (setq source (MC:--sect-val rule "source") category (MC:--sect-val rule "category")
+        pattern (MC:--sect-val rule "pattern") mode (MC:--sect-val rule "match_type"))
+  (cond
+    ((equal source "layer") (setq value (MC:--ref-val obs 'layer)))
+    ((equal source "block_name") (setq value (MC:--ref-val obs 'block_name)))
+    ((equal source "block_attribute")
+     (setq field (MC:--sect-val rule "attribute_tag") value (MC:--m10-get (MC:--ref-val obs 'attributes) field)))
+    ((equal source "table_description")
+     (setq field (MC:--sect-val rule "field") sid (MC:--ref-val obs 'source_set_id)
+           sections (MC:--ref-val schema 'sections))
+     (if (null field) (setq field "description"))
+     (if (and (MC:--str-p sid)
+              (equal (MC:--sect-val (MC:--sect-find sections (strcat "reference_set:" sid)) "enabled") "on")
+              (MC:--field-declared-p (MC:--columns-sec sections sid) field))
+       (setq value (MC:--m10-get (MC:--ref-val obs 'table_fields) field)))))
+  (if (and value (/= (MC:--trim value) ""))
+    (cond ((MC:--m10-test-pattern value pattern mode) (setq matched pattern))
+          ((equal source "table_description")
+           (setq keywords (MC:--sect-val aliases (MC:--lower category)))
+           (if keywords
+             (foreach alias (MC:--split keywords ",")
+               (setq alias (MC:--trim alias))
+               (if (and (null matched) (MC:--m10-test-pattern value alias mode))
+                 (setq matched alias)))))))
+  (if matched
+    (list (cons 'rule_id (substr (MC:--ref-val rule 'name) 6))
+          (cons 'priority (MC:--int-value (MC:--sect-val rule "priority")))
+          (cons 'category category) (cons 'source source) (cons 'field field)
+          (cons 'raw_value value) (cons 'match_type mode) (cons 'pattern pattern)
+          (cons 'matched_pattern matched) (cons 'rule_line (MC:--ref-val rule 'line)))))
+
+(defun MC:--m10-result (obs category id reason evidence errors)
+  (list (cons 'observation obs) (cons 'category category) (cons 'rule_id id) (cons 'reason reason)
+        (cons 'evidence evidence) (cons 'diagnostics errors) (cons 'integrity_verified nil)
+        (cons 'reference_processing_allowed nil) (cons 'reference_data_ready nil) (cons 'conversion_ready nil)))
+
+(defun MC:--m10-classify (obs cfg schema / sections aliases rule hit hits best tie priority category groups group conflicts)
+  (if (not (and (or (null obs) (MC:--session-alist-p obs))
+                (or (null (MC:--ref-val obs 'layer)) (MC:--str-p (MC:--ref-val obs 'layer)))
+                (or (null (MC:--ref-val obs 'block_name)) (MC:--str-p (MC:--ref-val obs 'block_name)))
+                (or (null (MC:--ref-val obs 'source_set_id)) (MC:--str-p (MC:--ref-val obs 'source_set_id)))
+                (MC:--m10-map-ok (MC:--ref-val obs 'attributes)) (MC:--m10-map-ok (MC:--ref-val obs 'table_fields))))
+    (MC:--m10-result obs "UNCLASSIFIED" nil "malformed_observation" nil '("invalid_or_duplicate_observation_field"))
+    (progn
+      (setq sections (MC:--ref-val cfg 'sections) aliases (MC:--sect-find sections "category_aliases"))
+      (foreach rule (MC:--sect-prefixed sections "rule:")
+        (if (and (equal (MC:--sect-val rule "enabled") "on") (setq hit (MC:--m10-hit obs rule aliases schema)))
+          (progn
+            (setq priority (MC:--ref-val hit 'priority) category (MC:--ref-val hit 'category)
+                  hits (cons hit hits) group (assoc priority groups))
+            (cond ((null group) (setq groups (cons (cons priority category) groups)))
+                  ((and (not (equal (cdr group) category)) (not (member priority conflicts)))
+                   (setq conflicts (cons priority conflicts))))
+            (if (or (null best) (< priority (MC:--ref-val best 'priority))) (setq best hit)))))
+      (cond (conflicts (MC:--m10-result obs "UNCLASSIFIED" nil "equal_priority_conflict" (reverse hits)
+                                        (list (cons 'conflicting_priorities (reverse conflicts)))))
+            (best (MC:--m10-result obs (MC:--ref-val best 'category) (MC:--ref-val best 'rule_id)
+                                   "matched" (reverse hits) nil))
+            (T (MC:--m10-result obs "UNCLASSIFIED" nil "no_matching_rule" nil nil))))))
+
+;;; Public entry uses only the M03-validated rules and schema in the current session.
+(defun MC:component-classify (observation / result)
+  (if (MC:--binary-ready-p MC:*session*)
+    (progn
+      (setq result (vl-catch-all-apply 'MC:--m10-classify
+                     (list observation (MC:--session-cfg MC:*session* 'component_rules)
+                                       (MC:--session-cfg MC:*session* 'schema))))
+      (if (vl-catch-all-error-p result)
+        (MC:--m10-result observation "UNCLASSIFIED" nil "classification_error" nil
+                         (list (MC:--exception-message "M10" result))) result))
+    (MC:--m10-result observation "UNCLASSIFIED" nil "synthetic_session_required" nil nil)))
+
+;;; The native diagnostic supplies invented observations and rules in memory.
+(defun MC:component-self-test (/ specs spec rule rules cfg schema cases test obs result repeat-result hit pass out gate)
+  (setq specs '(("syn_r001" "on" "210" "layer" "wildcard" "TEST-*-PLATE*" "PLATES")
+                ("syn_r002" "on" "310" "block_name" "prefix" "TEST-FLANGE-" "FLANGES")
+                ("syn_r003" "on" "410" "block_attribute" "wildcard" "PIPE*" "PIPES_BARS")
+                ("syn_r004" "on" "110" "table_description" "contains" "TEST-*-PLATE*" "PLATES")
+                ("syn_c001" "on" "250" "layer" "wildcard" "TEST-CONFLICT-*" "FLANGES")
+                ("syn_c002" "on" "250" "layer" "wildcard" "TEST-CONFLICT-*" "FASTENERS")
+                ("fit" "on" "-1" "layer" "exact" "TEST.?#" "FITTINGS")
+                ("bolt" "on" "5" "table_description" "exact" "TEST-BOLT" "FASTENERS")
+                ("agree" "on" "210" "layer" "exact" "TEST-A-PLATE" "PLATES")
+                ("off" "off" "-2" "layer" "exact" "OFF" "PLATES")
+                ("literal" "on" "100" "layer" "wildcard" "A[1],#?" "FITTINGS")))
+  (foreach spec specs
+    (setq rule (mapcar '(lambda (k v) (list k v))
+                 '("enabled" "priority" "source" "match_type" "pattern" "category") (cdr spec)))
+    (if (equal (car spec) "syn_r003") (setq rule (cons '("attribute_tag" "TESTTYPE") rule)))
+    (setq rules (cons (list (cons 'name (strcat "rule:" (car spec))) (cons 'kv rule)) rules)))
+  (setq cfg (list (cons 'sections (cons '((name . "category_aliases") (kv ("fasteners" "TEST-STUD,TEST-NUT")))
+                                       (reverse rules))))
+        schema '((sections ((name . "reference_set:test") (kv ("enabled" "on")))
+                           ((name . "columns:test") (kv ("description" "1"))))))
+  ;; name, observation, expected category, expected ID, reason, evidence count
+  (setq cases
+    '(("agreement" ((layer . "test-a-plate")) "PLATES" "syn_r001" "matched" 2)
+      ("priority" ((layer . "TEST-B-PLATE") (block_name . "TEST-FLANGE-X")) "PLATES" "syn_r001" "matched" 2)
+      ("block" ((block_name . "test-flange-X")) "FLANGES" "syn_r002" "matched" 1)
+      ("tag" ((attributes ("testtype" . "pipe-X"))) "PIPES_BARS" "syn_r003" "matched" 1)
+      ("wrong_tag" ((attributes ("OTHER" . "PIPE-X"))) "UNCLASSIFIED" nil "no_matching_rule" 0)
+      ("contains" ((source_set_id . "test") (table_fields ("description" . "a TEST-*-PLATE* b"))) "PLATES" "syn_r004" "matched" 1)
+      ("literal_contains" ((source_set_id . "test") (table_fields ("description" . "TEST-X-PLATE"))) "UNCLASSIFIED" nil "no_matching_rule" 0)
+      ("alias" ((source_set_id . "test") (table_fields ("description" . "Test-Nut"))) "FASTENERS" "bolt" "matched" 1)
+      ("alias_scope" ((layer . "TEST-NUT")) "UNCLASSIFIED" nil "no_matching_rule" 0)
+      ("missing_set" ((table_fields ("description" . "TEST-BOLT"))) "UNCLASSIFIED" nil "no_matching_rule" 0)
+      ("punctuation" ((layer . "TEST.?#")) "FITTINGS" "fit" "matched" 1)
+      ("glob" ((layer . "A[1],#Q")) "FITTINGS" "literal" "matched" 1)
+      ("conflict" ((layer . "TEST-CONFLICT-X")) "UNCLASSIFIED" nil "equal_priority_conflict" 2)
+      ("disabled" ((layer . "OFF")) "UNCLASSIFIED" nil "no_matching_rule" 0)
+      ("missing" nil "UNCLASSIFIED" nil "no_matching_rule" 0)
+      ("malformed" ((layer . 7)) "UNCLASSIFIED" nil "malformed_observation" 0)
+      ("duplicate_tag" ((attributes ("tag" . "X") ("TAG" . "Y"))) "UNCLASSIFIED" nil "malformed_observation" 0)
+      ("context" ((parent_component . "TEST-BOLT") (child_component . "TEST-NUT") (match_status . "MANUAL"))
+       "UNCLASSIFIED" nil "no_matching_rule" 0)))
+  (foreach test cases
+    (setq obs (cadr test) result (MC:--m10-classify obs cfg schema)
+          repeat-result (MC:--m10-classify obs cfg schema)
+          pass (and (equal result repeat-result) (equal obs (MC:--ref-val result 'observation))
+                    (equal (nth 2 test) (MC:--ref-val result 'category))
+                    (equal (nth 3 test) (MC:--ref-val result 'rule_id))
+                    (equal (nth 4 test) (MC:--ref-val result 'reason))
+                    (= (nth 5 test) (length (MC:--ref-val result 'evidence)))))
+    (foreach gate '(integrity_verified reference_processing_allowed reference_data_ready conversion_ready)
+      (if (not (equal (assoc gate result) (cons gate nil))) (setq pass nil)))
+    (setq out (cons (list (car test) (if pass 'PASS 'FAIL)) out)))
+  (reverse out))
+
 (defun MC:objectdbx-self-test ( / item result cases failures)
   (foreach item (MC:--dbx-files)
     (setq result (MC:objectdbx-synthetic-open (car item)))
@@ -5682,7 +5848,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M09 synthetic comparison and manual pairing")
+                            " - Stage 3.4 M10 synthetic component classification")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5798,5 +5964,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M09 synthetic comparison and manual pairing) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M10 synthetic component classification) loaded. Command: MC")
 (princ)

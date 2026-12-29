@@ -35,6 +35,33 @@ DESIGNATIONS USED
   TEST-ASTM-003 appears twice in the ASTM data -> duplicate key test
 
 RULES FOR SYNTHETIC FILES
+  M10 in-memory classifier (M11 discovery integration contract):
+  - (MC:component-classify observation) consumes an alist and the current
+    initialized synthetic session's M03-validated component rules and schema.
+    It does not discover drawing entities. The shipped validation fixture has
+    no active rules, so its ordinary classification result is UNCLASSIFIED.
+  - Optional symbol keys layer and block_name contain strings. attributes is
+    a map of tag/value string pairs, e.g. (attributes ("TESTTYPE" . "PIPE1")).
+    Supply source_set_id and table_fields only from the matched reference row.
+    table_fields uses the same map shape, keyed by schema field. A missing
+    value, disabled set or undeclared field supplies no match. Duplicate map
+    keys (case insensitive) and malformed values invalidate the observation.
+  - Parent/child, source handles and other provenance stay in observation.
+    They never substitute for the specified field or attribute tag. Component
+    context is not a description alias. M03 currently has no schema storage
+    for a field named component.
+  - Rule comparisons always ignore case. contains, prefix and exact treat
+    punctuation literally; only wildcard interprets * and ?. An enabled
+    table_description rule may also match its category's configured aliases
+    using its own field, match type and priority. Material comparison switches
+    and the preview's include_unclassified setting do not change classification.
+  - The result contains observation, category, rule_id, reason, evidence,
+    diagnostics and nil operational gates. Evidence is in rule-file order.
+    Lowest numeric priority wins; agreeing winners select the first ID and
+    retain every hit. A conflicting same-priority group yields UNCLASSIFIED
+    and lists the affected priority; the evidence identifies its rule IDs.
+  - (MC:component-self-test) exercises fictional rules entirely in memory.
+
   M09 manual pairing (synthetic, in memory):
   - (MC:manual-merge automatic rows schema) takes the original M08 result,
     the raw M02 [pairs] records (each is a list of ten strings followed by
