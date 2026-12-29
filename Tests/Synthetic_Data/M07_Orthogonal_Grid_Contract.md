@@ -1,4 +1,4 @@
-# M07-R1 synthetic orthogonal-grid contract
+# M07-R2 synthetic orthogonal-grid contract
 
 This extension applies only to the two allowlisted synthetic DWGs and to
 Tests/Synthetic_Data/synthetic_reference_schema.txt. M06 still validates their
@@ -44,6 +44,11 @@ stored extraction result), exact layout name, a four-number rectangle list, and
 numeric tolerance. This offline preview never approves merged spans or grants
 extraction permission. Copy coordinates only after reviewing actual candidates.
 
+MC:reference-reconstruct-open accepts five arguments: stored inspection,
+layout, region list, tolerance, and perimeter policy. The result is a preview
+only. Store it separately and pass the stored inspection or reconstruction to
+MC:reference-grid-review for compact cell and perimeter review.
+
 ## Synthetic schema extension
 
 Existing schemas without table_source retain native AcDbTable behavior.
@@ -69,6 +74,11 @@ do not acquire a material class or designation side from those labels.
 | grid_text_policy | single or lines |
 | grid_designation_policy | fictional_test or raw_candidate |
 | grid_merge_policy | reject or anchor_once |
+| grid_perimeter | closed (default), open_left, open_right, open_both |
+| grid_title_row | exclude (default) or include |
+| grid_blank_rows | reject (default) or skip |
+| grid_empty_groups | reject (default) or skip |
+| grid_multiple_material | reject (default) or raw_fragments |
 
 Remove native selection keys table_select, table_match and table_index when
 configuring orthogonal_grid. Unknown reference-set grid keys are errors.
@@ -83,11 +93,21 @@ The grid must contain at most 64 rows and 64 columns, and at most 1,024 atomic
 row/column locations. Row and column indices are 1-based, top-to-bottom and
 left-to-right. There may be at most 256 declared merged spans.
 
-Every perimeter edge must have actual line coverage. Clipping at the region
-boundary never invents an outer table border. Region selection should follow
-the real perimeter. A line crossing the selected rectangle is clipped and
-reported. Unrelated entities with known bounds wholly outside it are ignored.
-An entity whose placement cannot be established remains an explicit error.
+The default closed policy requires actual coverage on all four edges. A
+declared open left or right edge permits a virtual perimeter only if both
+full-width top and bottom horizontal lines terminate at the reviewed region
+X coordinate and no vertical line occupies that edge. Virtual edges are
+labeled region_derived_no_line_handle. Top and bottom always require actual
+coverage. An undeclared or partially present edge remains damaged. Clipping
+never creates a physical LINE. Unrelated entities outside the region are
+ignored, while uncertain placement inside it remains an error.
+
+grid_title_row = include uses a region with the title row, requires
+header_row of at least 2, and requires a declared full-width merged title cell
+with nonempty text at row 1. With exclude, the region starts at the header top.
+Full-width horizontal lines above that region appear as unapproved title
+candidates in MC:reference-grid-review. The operator reviews both region
+coordinates and row indices before configuring extraction.
 
 ### Explicit column mappings and repeated groups
 
@@ -176,6 +196,24 @@ Empty cells remain in topology. Empty mapped material cells block candidate
 record output. Empty other fields remain explicit empty observations.
 Any extraction error suppresses the candidate record collection for that
 configured region; inspection and reconstruction remain available.
+
+grid_blank_rows = skip omits a row only when every mapped field in both groups
+is empty. grid_empty_groups = skip omits one fully empty repeated group.
+A populated ITEM with an empty MATERIAL remains empty_material_cell.
+Local ITEM subdivisions remain in atomic topology. Only explicitly declared
+rectangular spans may join cells, and anchor_once emits a merged material
+candidate at its anchor row.
+
+grid_multiple_material = raw_fragments requires grid_text_policy = lines and
+permits multiple associated text fragments placed without overlap.
+raw_designation is then nil and raw_material_observations retains the original
+fragments. No string is split into inferred designations or equivalencies.
+Ambiguous text placement still blocks candidate extraction.
+
+MC:reference-grid-review reads a stored inspection or reconstruction result.
+It reports actual and virtual perimeter edges, coordinates, candidate merged
+spans, compact raw cell observations, blank rows/groups and error counts.
+It performs no drawing access.
 
 ## Result and safety contract
 

@@ -2893,14 +2893,38 @@
   ok
 )
 
-(defun MC:--grid-topology (prep spans tolerance / xs ys segments nr nc groups r c id cover errors
-                          component rr cc r0 r1 c0 c1 span cells declared merged boundary-count segment)
+(defun MC:--grid-open-edge-p (segments side xs ys tolerance / edge top bottom segment found-top found-bottom)
+  (setq edge (if (eq side 'left) (car xs) (last xs))
+        top (car ys) bottom (last ys))
+  (foreach segment segments
+    (if (and (eq (car segment) 'h)
+             (or (<= (abs (- (cadr segment) top)) tolerance)
+                 (<= (abs (- (cadr segment) bottom)) tolerance)))
+      (if (and (<= (abs (- (if (eq side 'left) (nth 2 segment) (nth 3 segment)) edge)) tolerance)
+               (<= (nth 2 segment) (+ (car xs) tolerance))
+               (>= (nth 3 segment) (- (last xs) tolerance)))
+        (if (<= (abs (- (cadr segment) top)) tolerance)
+          (setq found-top T) (setq found-bottom T)))))
+  (and found-top found-bottom
+       (= 0 (MC:--grid-cover segments 'v edge bottom top tolerance)))
+)
+
+(defun MC:--grid-topology (prep spans tolerance perimeter / xs ys segments nr nc groups r c id cover errors
+                          component rr cc r0 r1 c0 c1 span cells declared merged boundary-count segment
+                          open-left open-right virtual)
   (setq xs (MC:--ref-val prep 'x_boundaries) ys (MC:--ref-val prep 'y_boundaries)
         segments (MC:--ref-val prep 'segments) nr (1- (length ys)) nc (1- (length xs)))
+  (setq open-left (member perimeter '("open_left" "open_both"))
+        open-right (member perimeter '("open_right" "open_both")))
   (if (or (< nr 1) (< nc 1) (> nr 64) (> nc 64) (> (* nr nc) 1024)
+          (not (member perimeter '("closed" "open_left" "open_right" "open_both")))
           (not (MC:--grid-spans-p spans)))
     (setq errors (list "invalid_topology_dimensions_or_spans"))
     (progn
+      (if (and open-left (not (MC:--grid-open-edge-p segments 'left xs ys tolerance)))
+        (setq errors (cons "invalid_virtual_left_boundary" errors)))
+      (if (and open-right (not (MC:--grid-open-edge-p segments 'right xs ys tolerance)))
+        (setq errors (cons "invalid_virtual_right_boundary" errors)))
       (setq r 0)
       (repeat nr
         (setq c 0)
@@ -2912,7 +2936,16 @@
         (repeat (1+ nc)
           (setq cover (MC:--grid-cover segments 'v (nth c xs) (nth (1+ r) ys) (nth r ys) tolerance))
           (cond
-            ((or (= c 0) (= c nc)) (if (/= cover 1) (setq errors (cons "damaged_outer_boundary" errors))))
+            ((or (= c 0) (= c nc))
+             (if (and (= cover 0)
+                      (or (and (= c 0) open-left) (and (= c nc) open-right))
+                      (null (if (= c 0)
+                              (member "invalid_virtual_left_boundary" errors)
+                              (member "invalid_virtual_right_boundary" errors))))
+               (setq virtual (cons (list (if (= c 0) 'left 'right) (1+ r)
+                                         (nth c xs) (nth (1+ r) ys) (nth r ys)
+                                         'region_derived_no_line_handle) virtual))
+               (if (/= cover 1) (setq errors (cons "damaged_outer_boundary" errors)))))
             ((= cover -1) (setq errors (cons "partial_internal_boundary" errors)))
             ((= cover 0) (setq groups (MC:--grid-union groups (+ (* r nc) (1- c)) (+ (* r nc) c)))))
           (setq c (1+ c)))
@@ -2957,7 +2990,14 @@
       (foreach span spans
         (if (or (not (member span declared)) (> (length (vl-remove-if-not '(lambda (x) (equal x span)) spans)) 1))
           (setq errors (cons "declared_merge_does_not_match_topology" errors))))))
-  (list (cons 'cells (vl-sort cells '(lambda (a b)
+  (list (cons 'virtual_edges (reverse virtual))
+        (cons 'actual_edges
+          (list (cons 'top (= 1 (MC:--grid-cover segments 'h (car ys) (car xs) (last xs) tolerance)))
+                (cons 'bottom (= 1 (MC:--grid-cover segments 'h (last ys) (car xs) (last xs) tolerance)))
+                (cons 'left (= 1 (MC:--grid-cover segments 'v (car xs) (last ys) (car ys) tolerance)))
+                (cons 'right (= 1 (MC:--grid-cover segments 'v (last xs) (last ys) (car ys) tolerance)))))
+        (cons 'candidate_merge_spans (reverse (vl-remove-if-not '(lambda (x) (MC:--ref-val x 'merged)) cells)))
+        (cons 'cells (vl-sort cells '(lambda (a b)
          (if (= (MC:--ref-val a 'row) (MC:--ref-val b 'row))
            (< (MC:--ref-val a 'column) (MC:--ref-val b 'column))
            (< (MC:--ref-val a 'row) (MC:--ref-val b 'row))))))
@@ -3047,13 +3087,17 @@
   (list (cons 'cells (reverse populated)) (cons 'errors (reverse errors)) (cons 'warnings (reverse warnings)))
 )
 
-(defun MC:--grid-build (entities region tolerance spans policy / prep topology population errors)
+(defun MC:--grid-build (entities region tolerance spans policy)
+  (MC:--grid-build-policy entities region tolerance spans policy "closed")
+)
+
+(defun MC:--grid-build-policy (entities region tolerance spans policy perimeter / prep topology population errors)
   (setq prep (MC:--grid-preprocess entities region tolerance)
         errors (MC:--ref-val prep 'errors))
   (if (not (member policy '("single" "lines"))) (setq errors (cons "invalid_text_policy" errors)))
   (if (null errors)
     (progn
-      (setq topology (MC:--grid-topology prep spans tolerance)
+      (setq topology (MC:--grid-topology prep spans tolerance perimeter)
             errors (MC:--ref-val topology 'errors))
       (setq population (MC:--grid-populate (MC:--ref-val topology 'cells) (MC:--ref-val prep 'texts)
                                            (MC:--ref-val prep 'plane) tolerance policy))
@@ -3062,6 +3106,12 @@
         (cons 'region region) (cons 'tolerance tolerance)
         (cons 'rows (MC:--ref-val topology 'rows)) (cons 'columns (MC:--ref-val topology 'columns))
         (cons 'cells (MC:--ref-val population 'cells))
+        (cons 'perimeter_policy perimeter)
+        (cons 'actual_edges (MC:--ref-val topology 'actual_edges))
+        (cons 'virtual_edges (MC:--ref-val topology 'virtual_edges))
+        (cons 'candidate_merge_spans
+          (mapcar '(lambda (x) (MC:--ref-val x 'span))
+                  (MC:--ref-val topology 'candidate_merge_spans)))
         (cons 'boundary_count (length (MC:--ref-val prep 'segments)))
         (cons 'source_boundary_count (MC:--ref-val prep 'source_boundary_count))
         (cons 'boundaries (MC:--ref-val prep 'segments))
@@ -3129,6 +3179,18 @@
     (list (cons 'status "invalid_layout") (cons 'errors (list "require_one_explicit_layout")) (cons 'verified nil)))
 )
 
+;;; Inspection preview with an explicit perimeter policy. It grants no approval.
+(defun MC:reference-reconstruct-open (inspection layout region tolerance perimeter / group selected)
+  (if (assoc 'inspection inspection) (setq inspection (MC:--ref-val inspection 'inspection)))
+  (foreach group (MC:--ref-val inspection 'layouts)
+    (if (equal layout (MC:--ref-val group 'layout)) (setq selected (cons group selected))))
+  (if (= (length selected) 1)
+    (MC:--grid-build-policy (MC:--ref-val (car selected) 'entities)
+                            region tolerance nil "single" perimeter)
+    (list (cons 'status "invalid_layout") (cons 'errors (list "require_one_explicit_layout"))
+          (cons 'verified nil)))
+)
+
 
 ;;; Strict decimal text parser; no READ, exponent notation or evaluated forms.
 (defun MC:--grid-number (text / body parts number)
@@ -3156,7 +3218,8 @@
 
 (defun MC:--grid-config (schema sid / sections spec columns headers region tolerance spans text part span
                         errors row-start row-end header policy designation-policy merge-policy mapping kv field
-                        numbers labels used n group-count count index group cols seen span-key)
+                        numbers labels used n group-count count index group cols seen span-key perimeter title-policy
+                        blank-policy group-policy multiple-policy)
   (setq sections (cdr (assoc 'sections schema))
         spec (MC:--sect-find sections (strcat "reference_set:" sid))
         columns (MC:--sect-find sections (strcat "columns:" sid))
@@ -3172,7 +3235,9 @@
     (if (not (member (car kv) '("side" "material_class" "file" "enabled" "layout" "table_source"
                                "header_row" "data_start_row" "data_end_row"
                                "grid_region" "grid_tolerance" "grid_merges" "grid_text_policy"
-                               "grid_designation_policy" "grid_merge_policy")))
+                               "grid_designation_policy" "grid_merge_policy" "grid_perimeter"
+                               "grid_title_row" "grid_blank_rows" "grid_empty_groups"
+                               "grid_multiple_material")))
       (setq errors (cons (strcat "unknown_or_native_grid_key: " (car kv)) errors))))
   (setq text (MC:--sect-val spec "layout"))
   (if (not (and (MC:--str-p text) (/= (MC:--trim text) "")
@@ -3186,7 +3251,29 @@
         row-end (if (equal row-end "auto") 'auto (MC:--int-in-p row-end 1 64))
         policy (MC:--sect-val spec "grid_text_policy")
         designation-policy (MC:--sect-val spec "grid_designation_policy")
-        merge-policy (MC:--sect-val spec "grid_merge_policy"))
+        merge-policy (MC:--sect-val spec "grid_merge_policy")
+        perimeter (MC:--sect-val spec "grid_perimeter")
+        title-policy (MC:--sect-val spec "grid_title_row")
+        blank-policy (MC:--sect-val spec "grid_blank_rows")
+        group-policy (MC:--sect-val spec "grid_empty_groups")
+        multiple-policy (MC:--sect-val spec "grid_multiple_material"))
+  (if (null perimeter) (setq perimeter "closed"))
+  (if (null title-policy) (setq title-policy "exclude"))
+  (if (null blank-policy) (setq blank-policy "reject"))
+  (if (null group-policy) (setq group-policy "reject"))
+  (if (null multiple-policy) (setq multiple-policy "reject"))
+  (if (not (member perimeter '("closed" "open_left" "open_right" "open_both")))
+    (setq errors (cons "invalid_grid_perimeter" errors)))
+  (if (not (member title-policy '("exclude" "include")))
+    (setq errors (cons "invalid_grid_title_row" errors)))
+  (if (and (equal title-policy "include") (or (null header) (< header 2)))
+    (setq errors (cons "included_title_requires_later_header" errors)))
+  (if (not (member blank-policy '("reject" "skip"))) (setq errors (cons "invalid_grid_blank_rows" errors)))
+  (if (not (member group-policy '("reject" "skip"))) (setq errors (cons "invalid_grid_empty_groups" errors)))
+  (if (not (member multiple-policy '("reject" "raw_fragments")))
+    (setq errors (cons "invalid_grid_multiple_material" errors)))
+  (if (and (equal multiple-policy "raw_fragments") (not (equal policy "lines")))
+    (setq errors (cons "raw_fragments_requires_lines_text_policy" errors)))
   (if (not (MC:--grid-region-p region tolerance)) (setq errors (cons "invalid_region_or_tolerance" errors)))
   (if (not (and header row-start row-end (< header row-start)
                 (or (eq row-end 'auto) (<= row-start row-end))))
@@ -3241,6 +3328,9 @@
   (list (cons 'errors (reverse errors)) (cons 'region region) (cons 'tolerance tolerance)
         (cons 'layout (MC:--sect-val spec "layout")) (cons 'spans (reverse spans))
         (cons 'text_policy policy) (cons 'merge_policy merge-policy) (cons 'designation_policy designation-policy)
+        (cons 'perimeter perimeter) (cons 'title_policy title-policy)
+        (cons 'blank_policy blank-policy) (cons 'group_policy group-policy)
+        (cons 'multiple_policy multiple-policy)
         (cons 'header header) (cons 'data_start row-start) (cons 'data_end row-end)
         (cons 'mapping (reverse mapping)) (cons 'headers (MC:--ref-val headers 'kv))
         (cons 'group_count group-count) (cons 'source_set_id sid)
@@ -3255,6 +3345,24 @@
   (if (= (length found) 1) (car found))
 )
 
+(defun MC:--grid-group-empty-p (cells mapping row group / kv cell empty)
+  (setq empty T)
+  (foreach kv mapping
+    (setq cell (MC:--grid-cell-at cells row (nth group (cdr kv))))
+    (if (and cell (MC:--str-p (MC:--ref-val cell 'raw_text))
+             (/= (MC:--trim (MC:--ref-val cell 'raw_text)) ""))
+      (setq empty nil)))
+  empty
+)
+
+(defun MC:--grid-row-empty-p (cells mapping row count / group empty)
+  (setq group 0 empty T)
+  (repeat count
+    (if (not (MC:--grid-group-empty-p cells mapping row group)) (setq empty nil))
+    (setq group (1+ group)))
+  empty
+)
+
 (defun MC:--grid-records (grid config filename / cells mapping count end start header errors warnings kv cols column cell expected
                            r group material designation prefix records observations values rr seen other
                            fields key entry row-end material-col group-columns col)
@@ -3266,6 +3374,15 @@
                 (null (MC:--ref-val config 'errors)) end (<= start end) (<= end (MC:--ref-val grid 'rows))))
     (setq errors (list "unavailable_grid_or_invalid_data_range"))
     (progn
+      (if (equal (MC:--ref-val config 'title_policy) "include")
+        (progn
+          (setq cell (MC:--grid-cell-at cells 1 1))
+          (if (not (and cell
+                        (= (MC:--ref-val cell 'column_end) (MC:--ref-val grid 'columns))
+                        (MC:--ref-val cell 'merge_approved)
+                        (MC:--str-p (MC:--ref-val cell 'raw_text))
+                        (/= (MC:--trim (MC:--ref-val cell 'raw_text)) "")))
+            (setq errors (cons "included_title_requires_declared_full_width_cell" errors)))))
       (foreach kv mapping
         (setq expected (cadr (assoc (car kv) (MC:--ref-val config 'headers))))
         (foreach column (cdr kv)
@@ -3284,8 +3401,15 @@
                     material (MC:--grid-cell-at cells r material-col)
                     designation (MC:--ref-val material 'raw_text))
               (cond
+                ((and (MC:--grid-row-empty-p cells mapping r count)
+                      (equal (MC:--ref-val config 'blank_policy) "skip")) nil)
+                ((and (MC:--grid-group-empty-p cells mapping r group)
+                      (equal (MC:--ref-val config 'group_policy) "skip")) nil)
                 ((not (and (MC:--str-p designation) (/= (MC:--trim designation) "")))
                  (setq errors (cons "empty_material_cell" errors)))
+                ((and (> (length (MC:--ref-val material 'raw_fragments)) 1)
+                      (not (equal (MC:--ref-val config 'multiple_policy) "raw_fragments")))
+                 (setq errors (cons "multiple_material_requires_raw_fragments_policy" errors)))
                 ((and (MC:--ref-val material 'merged) (equal (MC:--ref-val config 'merge_policy) "reject"))
                  (setq errors (cons "merged_material_requires_anchor_once_policy" errors)))
                 ((or (< (MC:--ref-val material 'row) start) (> (MC:--ref-val material 'row_end) end))
@@ -3319,7 +3443,12 @@
                      (setq errors (cons "merged_material_crosses_repeated_groups" errors))))
                  (setq records (cons (list (cons 'file filename) (cons 'layout (MC:--ref-val config 'layout))
                                            (cons 'group (1+ group)) (cons 'span (MC:--ref-val material 'span))
-                                           (cons 'raw_designation designation) (cons 'field_observations (reverse observations))
+                                           (cons 'raw_designation
+                                             (if (> (length (MC:--ref-val material 'raw_fragments)) 1)
+                                               nil designation))
+                                           (cons 'raw_material_observations
+                                             (MC:--ref-val material 'raw_fragments))
+                                           (cons 'field_observations (reverse observations))
                                            (cons 'source_set_id (MC:--ref-val config 'source_set_id))
                                            (cons 'schema_declared_side (MC:--ref-val config 'schema_side))
                                            (cons 'schema_declared_material_class (MC:--ref-val config 'schema_material_class))
@@ -3583,16 +3712,18 @@
      (setq errors (append errors (MC:--ref-val (car selected) 'errors)))
      (if (null errors)
        (progn
-         (setq grid (MC:--grid-build (MC:--ref-val (car selected) 'entities)
+         (setq grid (MC:--grid-build-policy (MC:--ref-val (car selected) 'entities)
                        (MC:--ref-val config 'region) (MC:--ref-val config 'tolerance)
-                       (MC:--ref-val config 'spans) (MC:--ref-val config 'text_policy)))
+                       (MC:--ref-val config 'spans) (MC:--ref-val config 'text_policy)
+                       (MC:--ref-val config 'perimeter)))
          (setq grid (cons (cons 'layout (MC:--ref-val config 'layout)) grid)
                errors (MC:--ref-val grid 'errors))
          (if (null errors)
            (progn
              (setq mapped (MC:--grid-records grid config filename))
              (setq errors (MC:--ref-val mapped 'errors))))))
-     (append (list (cons 'inspection inspection) (cons 'reconstruction grid)
+     (append (list (cons 'inspection inspection) (cons 'grid_configuration config)
+                   (cons 'reconstruction grid)
                    (cons 'candidate_records (if errors nil (MC:--ref-val mapped 'candidate_records)))
                    (cons 'extraction_verified nil))
              (MC:--assoc-set (MC:--dbx-result (if errors "schema_mismatch" "candidate") nil)
@@ -3677,6 +3808,99 @@
         (cons 'reference_processing_allowed (MC:--ref-val test-result 'reference_processing_allowed))
         (cons 'reference_data_ready (MC:--ref-val test-result 'reference_data_ready))
         (cons 'conversion_ready (MC:--ref-val test-result 'conversion_ready)))
+)
+
+;;; Horizontal lines directly above a reviewed rectangle are title candidates.
+;;; Their coordinates remain suggestions; no line is promoted to an approved edge.
+(defun MC:--grid-title-lines (inspection layout region tolerance / group entity a b candidates)
+  (if (MC:--grid-region-p region tolerance)
+    (foreach group (MC:--ref-val inspection 'layouts)
+      (if (equal (MC:--ref-val group 'layout) layout)
+        (foreach entity (MC:--ref-val group 'entities)
+          (setq a (MC:--ref-val entity 'start) b (MC:--ref-val entity 'end))
+          (if (and (equal (MC:--ref-val entity 'type) "AcDbLine")
+                   (MC:--ref-point-p a) (MC:--ref-point-p b)
+                   (<= (abs (- (cadr a) (cadr b))) tolerance)
+                   (> (cadr a) (+ (nth 3 region) tolerance))
+                   (<= (abs (- (min (car a) (car b)) (car region))) tolerance)
+                   (<= (abs (- (max (car a) (car b)) (nth 2 region))) tolerance))
+            (setq candidates (cons (list (cons 'y (cadr a))
+                                         (cons 'handle (MC:--ref-val entity 'handle))
+                                         (cons 'approved nil)) candidates)))))))
+  (reverse candidates)
+)
+
+;;; Review a stored inspection, preview or extraction result. No COM or files.
+(defun MC:reference-grid-review (stored / inspection grid config group layouts item cells cell observations
+                                     blank-rows blank-groups row count errors conflicts top header)
+  (setq inspection (if (assoc 'inspection stored) (MC:--ref-val stored 'inspection) stored)
+        grid (if (assoc 'reconstruction stored) (MC:--ref-val stored 'reconstruction) stored)
+        config (MC:--ref-val stored 'grid_configuration)
+        cells (MC:--ref-val grid 'cells)
+        count (MC:--ref-val config 'group_count))
+  (foreach group (MC:--ref-val inspection 'layouts)
+    (setq layouts (cons (MC:--ref-val group 'layout) layouts)))
+  (foreach cell cells
+    (if (< (length observations) 512)
+      (setq observations
+        (cons (list (cons 'span (MC:--ref-val cell 'span))
+                    (cons 'raw_text (MC:--ref-val cell 'raw_text))
+                    (cons 'fragments (MC:--ref-val cell 'raw_fragments))
+                    (cons 'handles (mapcar '(lambda (e) (MC:--ref-val e 'handle))
+                                           (MC:--ref-val cell 'texts))))
+              observations)))
+    (if (and (<= (MC:--ref-val cell 'row) 2) (MC:--str-p (MC:--ref-val cell 'raw_text)))
+      (setq top (cons (list (MC:--ref-val cell 'row) (MC:--ref-val cell 'column)
+                             (MC:--ref-val cell 'raw_text)) top))))
+  (if (and count (MC:--ref-val config 'mapping))
+    (progn
+      (setq row 1)
+      (repeat (MC:--ref-val grid 'rows)
+        (if (MC:--grid-row-empty-p cells (MC:--ref-val config 'mapping) row count)
+          (setq blank-rows (cons row blank-rows)))
+        (setq item 0)
+        (repeat count
+          (if (MC:--grid-group-empty-p cells (MC:--ref-val config 'mapping) row item)
+            (setq blank-groups (cons (list row (1+ item)) blank-groups)))
+          (setq item (1+ item)))
+        (setq row (1+ row)))))
+  (setq errors (append (MC:--ref-val grid 'errors) (MC:--ref-val stored 'errors)))
+  (foreach item errors
+    (if (and (MC:--str-p item)
+             (or (vl-string-search "conflict" item) (vl-string-search "overlap" item)
+                 (vl-string-search "uncertain" item)))
+      (setq conflicts (cons item conflicts))))
+  (list (cons 'filename (MC:--ref-val inspection 'file))
+        (cons 'layout (MC:--ref-val grid 'layout))
+        (cons 'layout_names (reverse layouts))
+        (cons 'candidate_rectangle (MC:--ref-val grid 'region))
+        (cons 'discovered_rectangles
+          (mapcar '(lambda (x) (MC:--ref-val x 'region))
+            (MC:--ref-val
+              (MC:--ref-val (car (vl-remove-if-not
+                '(lambda (x) (equal (MC:--ref-val x 'layout) (MC:--ref-val grid 'layout)))
+                (MC:--ref-val inspection 'layouts))) 'reconstruction)
+              'candidate_regions)))
+        (cons 'actual_perimeter (MC:--ref-val grid 'actual_edges))
+        (cons 'virtual_perimeter (MC:--ref-val grid 'virtual_edges))
+        (cons 'x_boundaries (MC:--ref-val grid 'x_boundaries))
+        (cons 'y_boundaries (MC:--ref-val grid 'y_boundaries))
+        (cons 'title_header_candidates (reverse top))
+        (cons 'title_top_line_candidates
+          (MC:--grid-title-lines inspection (MC:--ref-val grid 'layout)
+                                  (MC:--ref-val grid 'region)
+                                  (MC:--ref-val grid 'tolerance)))
+        (cons 'configured_title_policy (MC:--ref-val config 'title_policy))
+        (cons 'configured_header_row (MC:--ref-val config 'header))
+        (cons 'candidate_merge_spans (MC:--ref-val grid 'candidate_merge_spans))
+        (cons 'cell_observations (reverse observations))
+        (cons 'blank_rows (reverse blank-rows))
+        (cons 'blank_groups (reverse blank-groups))
+        (cons 'conflicting_text_categories (reverse conflicts))
+        (cons 'error_counts (MC:--ref-error-counts errors))
+        (cons 'warning_counts (MC:--ref-error-counts (MC:--ref-val grid 'warnings)))
+        (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil) (cons 'conversion_ready nil))
 )
 
 (defun MC:--ref-work (doc name task / inspection)
