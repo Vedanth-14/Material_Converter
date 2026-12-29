@@ -2,7 +2,7 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M08 foundation and synthetic reference inspection.
+;;; STAGE 3.4 - M00-M09 foundation and synthetic reference inspection.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
@@ -13,6 +13,8 @@
 ;;;   M07-R5-R1 Merged ITEM headers and source-cell observations
 ;;;
 ;;;   M08 Comparison normalization and direction-aware synthetic AUTO matching
+;;;
+;;;   M09 Synthetic manual pair validation and evidence merge
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -32,8 +34,7 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   production reference access, manual pairing
-;;;   (M09), classification (M10), drawing scanning (M11), planning
+;;;   production reference access, classification (M10), drawing scanning (M11), planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
 ;;;   M06 opens only digest-checked synthetic inputs. Production reference
@@ -4387,6 +4388,221 @@
                           '("missing_or_failed_M07_result"))))
         (cons 'conversion_ready nil)))
 
+;;; M09 - synthetic, in-memory only. Raw rows retain M02's (fields line) shape.
+(defun MC:--m09-pairs (rows sets opts override / row fields line id ids errors active en us side pair prior collisions)
+  (foreach row rows
+    (if (not (and (MC:--proper-list-p row) (= (length row) 2)
+                  (eq (type (cadr row)) 'INT) (> (cadr row) 0)
+                  (MC:--string-list-p (car row)) (= (length (car row)) 10)))
+      (setq errors (cons "malformed_ten_field_pair_or_line" errors))
+      (progn
+        (setq fields (car row) line (cadr row) id (car fields)
+              errors (append errors (MC:--pair-record-errors fields line sets override)))
+        (foreach pair fields
+          (if (vl-string-search "|" pair) (setq errors (cons "embedded_pair_delimiter" errors))))
+        (if (member id ids) (setq errors (cons (strcat "duplicate_pair_id: " id) errors)))
+        (setq ids (cons id ids))
+        (if (equal (nth 4 fields) "active")
+          (progn
+            (setq en (MC:--m08-key (nth 1 fields) opts) us (MC:--m08-key (nth 2 fields) opts)
+                  side (cadr (assoc (MC:--lower (nth 6 fields)) sets)))
+            (if (or (null en) (null us) (equal en us))
+              (setq errors (cons (strcat "invalid_normalized_pair: " id) errors)))
+            (foreach prior active
+              (if (and (equal (nth 3 prior) (nth 3 fields)) (equal (nth 4 prior) side)
+                       (or (equal en (nth 1 prior)) (equal us (nth 2 prior))))
+                (setq collisions (cons (list (if (and (equal en (nth 1 prior)) (equal us (nth 2 prior)))
+                                             "duplicate_active_mapping" "conflicting_active_mapping")
+                                             (car prior) id) collisions))))
+            (setq active (cons (list id en us (nth 3 fields) side
+                                     (MC:--lower (nth 5 fields)) (MC:--lower (nth 6 fields)) row) active)))))))
+  (list (cons 'active (reverse active)) (cons 'pair_diagnostics (reverse collisions)) (cons 'errors errors)))
+
+(defun MC:--m09-fallback (sections src dst / join a b ok)
+  (setq ok T)
+  (foreach join (MC:--sect-prefixed sections "join:")
+    (setq a (MC:--lower (MC:--trim (MC:--sect-val join "from_set")))
+          b (MC:--lower (MC:--trim (MC:--sect-val join "to_set"))))
+    (if (and (equal (MC:--sect-val join "enabled") "on")
+             (or (and (equal a src) (or (equal dst "-") (equal b dst))) (and (equal b src) (or (equal dst "-") (equal a dst))))
+             (not (equal (MC:--sect-val join "allow_manual_fallback") "on")))
+      (setq ok nil)))
+  ok)
+
+(defun MC:--m09-merge-row (auto pool pairs sets sections direction override / src rec forward side us-side cls sid key
+                           p q src-set dst-set dst-side dst-key norm record hits manual conflict errors status
+                           free item original automatic same applicable sibling sources)
+  (setq original (MC:--ref-val auto 'status) status original src (MC:--ref-val auto 'source)
+        rec (MC:--ref-val src 'record) sid (MC:--ref-val rec 'source_set_id)
+        forward (member direction '("EN_TO_ASTM" "EN_TO_ASME"))
+        us-side (if (member direction '("EN_TO_ASTM" "ASTM_TO_EN")) "ASTM" "ASME")
+        side (if forward "EN" us-side) dst-side (if forward us-side "EN")
+        cls (MC:--ref-val rec 'material_class) key (MC:--ref-val (car (MC:--ref-val src 'observations)) 'key))
+  (if (MC:--m08-eligible src sets side)
+    (foreach p pairs
+      (setq src-set (if forward (nth 5 p) (nth 6 p)) dst-set (if forward (nth 6 p) (nth 5 p))
+            dst-key (if forward (nth 2 p) (nth 1 p)))
+      (if (and (equal cls (nth 3 p)) (equal us-side (nth 4 p))
+               (equal key (if forward (nth 1 p) (nth 2 p)))
+               (or (equal src-set sid) (equal src-set "-")))
+        (progn
+          ;; M03 flags collisions at either endpoint within class and US standard,
+          ;; including conflicts in the direction opposite the current lookup.
+          (foreach q pairs
+            (if (and (not (equal (car p) (car q))) (equal cls (nth 3 q)) (equal us-side (nth 4 q))
+                     (or (equal (nth 1 p) (nth 1 q)) (equal (nth 2 p) (nth 2 q))))
+              (setq conflict T sibling (cons (nth 7 q) sibling))))
+          (setq hits nil sources nil)
+          (foreach norm pool
+            (setq record (MC:--ref-val norm 'record))
+            (if (and (equal src-set "-") (MC:--m08-eligible norm sets side)
+                     (equal cls (MC:--ref-val record 'material_class))
+                     (equal key (MC:--ref-val (car (MC:--ref-val norm 'observations)) 'key)))
+              (setq sources (cons norm sources)))
+            (if (and (MC:--m08-eligible norm sets dst-side)
+                     (equal cls (MC:--ref-val record 'material_class))
+                     (or (equal dst-set "-") (equal dst-set (MC:--ref-val record 'source_set_id)))
+                     (equal dst-key (MC:--ref-val (car (MC:--ref-val norm 'observations)) 'key)))
+              (setq hits (cons norm hits))))
+          (setq free (or (null hits) (equal src-set "-") (equal dst-set "-"))
+                applicable T)
+          (cond ((or (> (length hits) 1) (> (length sources) 1)) (setq conflict T applicable nil))
+                ((and free (not override)) (setq applicable nil errors (cons "counterpart_not_in_reference_records" errors)))
+                ((and (equal original "UNMATCHED")
+                      (not (MC:--m09-fallback sections sid
+                        (if (and (equal dst-set "-") hits)
+                          (MC:--ref-val (MC:--ref-val (car hits) 'record) 'source_set_id) dst-set))))
+                 (setq applicable nil errors (cons "manual_fallback_disabled" errors))))
+          (setq item (list (cons 'pair_id (car p)) (cons 'raw_pair (nth 7 p))
+                           (cons 'counterpart_key dst-key) (cons 'counterparts (reverse hits))
+                           (cons 'raw_counterpart (nth (if forward 2 1) (car (nth 7 p))))
+                           (cons 'free_text_override (and free override)) (cons 'eligible applicable)))
+          (setq manual (cons item manual))))))
+  (cond
+    ((or conflict (> (length manual) 1)) (setq status "AMBIGUOUS" errors (cons "duplicate_or_conflicting_manual_evidence" errors)))
+    ((equal original "AMBIGUOUS") (setq errors (cons "automatic_ambiguity_retained" errors)))
+    ((and manual (equal original "AUTO"))
+     (setq automatic (MC:--ref-val (car (MC:--ref-val auto 'evidence)) 'counterpart)
+           same (equal (list automatic) (MC:--ref-val (car manual) 'counterparts)))
+     (if (not same) (setq status "AMBIGUOUS" errors (cons "auto_manual_conflict" errors))))
+    ((and manual (MC:--ref-val (car manual) 'eligible)) (setq status "MANUAL")))
+  (list (cons 'status status) (cons 'automatic auto) (cons 'manual (reverse manual))
+        (cons 'related_pairs (reverse sibling)) (cons 'diagnostics (reverse errors))
+        (cons 'warnings (if (and manual (MC:--ref-val (car manual) 'free_text_override)) '("explicit_free_text_override")))))
+
+(defun MC:--m09-result (automatic matches errors)
+  (list (cons 'status (if errors "error" "ok")) (cons 'automatic automatic)
+        (cons 'matches matches) (cons 'errors errors) (cons 'integrity_verified nil)
+        (cons 'reference_processing_allowed nil) (cons 'reference_data_ready nil) (cons 'conversion_ready nil)))
+
+(defun MC:--m09-run (automatic rows schema opts / sections policy enabled override sets checked errors normalized
+                     direction replay row matches)
+  (setq sections (MC:--ref-val schema 'sections) policy (MC:--sect-find sections "manual_pairing")
+        enabled (MC:--sect-val policy "enabled") override (MC:--sect-val policy "allow_free_text_override")
+        normalized (MC:--ref-val automatic 'normalized_records) direction (MC:--ref-val automatic 'direction))
+  (if (not (and opts (equal (MC:--ref-val automatic 'status) "ok")
+                (MC:--proper-list-p rows) (member enabled '("on" "off"))
+                (member override '("on" "off")) (equal (MC:--sect-val policy "conflict_policy") "flag")))
+    (setq errors '("invalid_manual_policy_inputs_or_settings"))
+    (progn
+      ;; M08 results do not store their settings/schema. Bind incoming evidence
+      ;; to the current synthetic context by replaying only the in-memory join.
+      (setq replay (MC:--m08-run (mapcar '(lambda (x) (MC:--ref-val x 'record)) normalized)
+                                 schema direction opts))
+      (if (not (equal automatic replay)) (setq errors '("stale_or_inconsistent_automatic_result")))
+      (setq sets (MC:--set-lookup schema) override (equal override "on")
+            checked (MC:--m09-pairs rows sets opts override) errors (append errors (MC:--ref-val checked 'errors)))))
+  (if (null errors)
+    (foreach row (MC:--ref-val automatic 'matches)
+      (setq matches (cons (MC:--m09-merge-row row normalized
+                            (if (equal enabled "on") (MC:--ref-val checked 'active))
+                            sets sections direction override) matches))))
+  (cons (cons 'pair_diagnostics (MC:--ref-val checked 'pair_diagnostics))
+        (MC:--m09-result automatic (reverse matches) errors)))
+
+(defun MC:manual-merge (automatic rows schema / opts k setting result)
+  (setq opts (MC:--m08-settings))
+  (foreach k '("matching/allow_ambiguous_autoconvert" "matching/allow_unmatched_autoconvert")
+    (setq setting (MC:--settings-get MC:*session* k))
+    (if (not (and (member (MC:--ref-val setting 'status) '("ok" "warning"))
+                  (equal (MC:--ref-val setting 'value) "off"))) (setq opts nil)))
+  (setq result (vl-catch-all-apply 'MC:--m09-run (list automatic rows schema opts)))
+  (if (vl-catch-all-error-p result)
+    (MC:--m09-result automatic nil (list (MC:--exception-message "M09" result))) result))
+
+;;; Compact native regression: explicitly fictional records only.
+(defun MC:--m09-test-case (tag / us usid override direction en dst alt schema sections cols mp join records fields
+                           rows automatic result row status expected pass checks original)
+  (setq us (if (member tag '("EN_TO_ASME" "ASME_TO_EN")) "ASME" "ASTM") usid (MC:--lower us)
+        direction (if (member tag '("ASTM_TO_EN" "ASME_TO_EN" "EN_TO_ASME")) tag "EN_TO_ASTM")
+        override (if (member tag '("override" "unresolved_standard")) "on" "off")
+        cols '(("column_mode" "index") ("designation" "1") ("cross_ref" "2"))
+        mp (list '(name . "manual_pairing") (cons 'kv (list '("enabled" "on") '("conflict_policy" "flag")
+                                                            (list "allow_free_text_override" override))))
+        sections (list '((name . "meta") (kv ("data_class" "synthetic") ("status" "test_only")))
+                       '((name . "reference_set:en") (kv ("enabled" "on") ("side" "EN") ("material_class" "carbon")))
+                       (list (cons 'name (strcat "reference_set:" usid))
+                             (cons 'kv (list '("enabled" "on") (list "side" us) '("material_class" "carbon"))))
+                       (list '(name . "columns:en") (cons 'kv cols))
+                       (list (cons 'name (strcat "columns:" usid)) (cons 'kv cols)) mp))
+  (setq join (list '(name . "join:test")
+               (cons 'kv (list '("order" "1") '("enabled" "on") '("strategy" "explicit_cross_reference")
+                               '("from_set" "en") '("from_field" "cross_ref") (list "to_set" usid)
+                               '("to_field" "designation") '("require_unique" "on")
+                               '("material_class_must_match" "on")
+                               (list "allow_manual_fallback" (if (equal tag "fallback_off") "off" "on"))))))
+  (setq schema (list '(status . "ok") (cons 'sections (cons join sections)))
+        en '((raw_designation . "TEST-E") (raw_material_observations "TEST-E")
+             (verified . T) (source_set_id . "en") (side . "EN") (material_class . "carbon"))
+        dst (list '(raw_designation . "TEST-A") '(raw_material_observations "TEST-A") '(verified . T)
+                  (cons 'source_set_id usid) (cons 'side us) '(material_class . "carbon"))
+        alt (MC:--assoc-set (MC:--assoc-set dst 'raw_designation "TEST-B") 'raw_material_observations '("TEST-B")))
+  (if (member tag '("agree" "disagree" "ambiguous_auto"))
+    (setq en (cons '(field_observations ("cross_ref" ((raw_fragments "TEST-A")))) en)))
+  (if (equal tag "unverified") (setq en (MC:--assoc-set en 'verified nil)))
+  (setq records (list en dst alt))
+  (if (equal tag "ambiguous_auto") (setq records (cons dst records)))
+  (if (equal tag "standard_mismatch") (setq records (list en (MC:--assoc-set dst 'side "ASME"))))
+  (setq fields (list "MP-TEST-1" "TEST-E"
+                     (cond ((equal tag "disagree") "TEST-B") ((member tag '("override" "override_off")) "TEST-FREE") (T "TEST-A"))
+                     (if (equal tag "wrong_class") "stainless" "carbon")
+                     (if (equal tag "disabled") "disabled" "active")
+                     (cond ((equal tag "missing_set") "unknown") ((equal tag "wrong_side") usid)
+                           ((equal tag "override") "-") (T "en"))
+                     (if (equal tag "unresolved_standard") "-" usid)
+                     "2026-01-01 00:00:00" "2026-01-01 00:00:00" "fictional")
+        rows (list (list fields 1)))
+  (cond ((equal tag "duplicate_id") (setq rows (cons (list fields 2) rows)))
+        ((equal tag "conflict") (setq rows (cons (list (cons "MP-TEST-2" (cdr (subst "TEST-B" "TEST-A" fields))) 2) rows)))
+        ((equal tag "malformed") (setq rows (list (list (cdr fields) 1)))))
+  (setq automatic (MC:automatic-match records schema direction)
+        original (vl-prin1-to-string (list automatic rows records))
+        result (MC:manual-merge automatic rows schema)
+        row (car (MC:--ref-val result 'matches))
+        status (if (equal (MC:--ref-val result 'status) "error") "error" (MC:--ref-val row 'status))
+        expected (cond ((member tag '("missing_set" "wrong_side" "wrong_class" "unresolved_standard" "duplicate_id" "malformed")) "error")
+                       ((member tag '("conflict" "disagree" "ambiguous_auto")) "AMBIGUOUS")
+                       ((member tag '("disabled" "override_off" "unverified" "standard_mismatch" "fallback_off")) "UNMATCHED")
+                       ((equal tag "agree") "AUTO") (T "MANUAL")))
+  (setq pass (and (equal status expected) (equal (MC:--ref-val automatic 'status) "ok")
+                  (equal original (vl-prin1-to-string (list automatic rows records)))
+                  (equal automatic (MC:--ref-val result 'automatic))
+                  (if (member status '("MANUAL" "AUTO"))
+                    (and (equal (MC:--ref-val (car (MC:--ref-val row 'manual)) 'pair_id) "MP-TEST-1")
+                         (equal (MC:--ref-val row 'automatic) (car (MC:--ref-val automatic 'matches)))) T)
+                  (if (equal tag "override") (member "explicit_free_text_override" (MC:--ref-val row 'warnings)) T)))
+  (foreach checks '(integrity_verified reference_processing_allowed reference_data_ready conversion_ready)
+    (if (not (equal (assoc checks result) (cons checks nil))) (setq pass nil)))
+  (list tag expected status (if pass 'PASS 'FAIL)))
+
+(defun MC:manual-self-test (/ tag cases)
+  (foreach tag '("EN_TO_ASTM" "EN_TO_ASME" "ASTM_TO_EN" "ASME_TO_EN" "disabled" "duplicate_id"
+                 "conflict" "agree" "disagree" "ambiguous_auto" "missing_set" "wrong_side" "wrong_class"
+                 "standard_mismatch" "override" "override_off" "unresolved_standard" "malformed"
+                 "unverified" "fallback_off")
+    (setq cases (cons (MC:--m09-test-case tag) cases)))
+  (reverse cases))
+
 (defun MC:objectdbx-self-test ( / item result cases failures)
   (foreach item (MC:--dbx-files)
     (setq result (MC:objectdbx-synthetic-open (car item)))
@@ -5466,7 +5682,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M08 synthetic comparison and automatic matching")
+                            " - Stage 3.4 M09 synthetic comparison and manual pairing")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5582,5 +5798,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M08 synthetic comparison and automatic matching) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M09 synthetic comparison and manual pairing) loaded. Command: MC")
 (princ)

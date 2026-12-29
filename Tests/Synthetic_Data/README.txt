@@ -35,6 +35,22 @@ DESIGNATIONS USED
   TEST-ASTM-003 appears twice in the ASTM data -> duplicate key test
 
 RULES FOR SYNTHETIC FILES
+  M09 manual pairing (synthetic, in memory):
+  - (MC:manual-merge automatic rows schema) takes the original M08 result,
+    the raw M02 [pairs] records (each is a list of ten strings followed by
+    its line number, i.e. (fields line)), and the parsed synthetic schema.
+    It checks M04 safety settings and replays the in-memory automatic join
+    to detect stale evidence. Invalid input returns errors and no merged rows.
+  - Each merged row retains its automatic row separately from manual evidence,
+    including pair IDs, original rows, target records and explicit override
+    warnings. Agreement retains AUTO with both sources of evidence. Conflicts
+    return AMBIGUOUS. File-wide duplicate/conflict pairs are listed separately.
+    A disabled pair supplies no evidence. A missing eligible target requires
+    explicit override permission; an unresolved ASTM/ASME reference is rejected.
+    Every source must still satisfy M08 eligibility. No session gates change.
+  - (MC:manual-self-test) returns (case expected actual PASS/FAIL) rows for
+    in-memory TEST records using the initialized synthetic session settings.
+
   M08 in-memory interfaces (implementation contract):
   - (MC:automatic-match records schema direction) requires an initialized
     synthetic session and uses its eight effective M04 comparison settings.
