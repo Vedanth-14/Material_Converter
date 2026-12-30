@@ -2,7 +2,7 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M10 foundation and synthetic reference inspection.
+;;; STAGE 3.4 - M00-M11 foundation and synthetic reference inspection.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
@@ -17,6 +17,8 @@
 ;;;   M09 Synthetic manual pair validation and evidence merge
 ;;;
 ;;;   M10 In-memory component rule classification
+;;;
+;;;   M11 Read-only discovery in an explicitly approved synthetic working drawing
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -36,7 +38,7 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   production reference access, drawing scanning (M11), planning
+;;;   production reference access, planning
 ;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
 ;;;   M06 opens only digest-checked synthetic inputs. Production reference
@@ -4769,6 +4771,235 @@
     (setq out (cons (list (car test) (if pass 'PASS 'FAIL)) out)))
   (reverse out))
 
+;;; M11 - read-only discovery. Approval is an exact, independently supplied
+;;; synthetic working path for ONE synchronous call; nothing is cached.
+(defun MC:--m11-active-id (approved / path token)
+  (if (and (= 1 (getvar "DWGTITLED"))
+           (setq path (MC:--workspace-lexical-check (strcat (getvar "DWGPREFIX") (getvar "DWGNAME"))))
+           (equal path approved) (setq token (tblobjname "LAYER" "0")))
+    (list path token)))
+
+(defun MC:--m11-note (level reason handle layout detail)
+  (setq MC:--m11-notes (cons (list (cons 'level level) (cons 'reason reason)
+                                   (cons 'handle handle) (cons 'layout layout) (cons 'detail detail)) MC:--m11-notes))
+  (if (eq level 'error) (setq MC:--m11-incomplete T)))
+
+(defun MC:--m11-emit (kind handle layer raw extra / rec)
+  (cond ((not (and (MC:--str-p handle) (/= handle "") (MC:--str-p layer) (/= layer "") (MC:--str-p raw)))
+         (MC:--m11-note 'error "missing_identity_or_text" handle MC:--m11-layout kind))
+        ((equal (MC:--trim raw) "") (MC:--m11-note 'skip "empty_text" handle MC:--m11-layout extra))
+        (T (setq rec (append (list (cons 'entity_type kind) (cons 'handle handle) (cons 'layer layer)
+                                   (cons 'document MC:--m11-id) (cons 'layout MC:--m11-layout)
+                                   (cons 'raw_text raw)) extra)
+                 MC:--m11-rows (cons rec MC:--m11-rows)))))
+
+(defun MC:--m11-table (obj handle layer / nr nc r c merged top bottom left right contents)
+  (setq nr (vla-get-Rows obj) nc (vla-get-Columns obj) r 0)
+  (repeat nr
+    (setq c 0)
+    (repeat nc
+      (setq merged (vla-IsMergedCell obj r c 'top 'bottom 'left 'right))
+      (cond
+        ((eq merged :vlax-false) (setq top r bottom r left c right c))
+        ((not (and (eq merged :vlax-true) (eq (type top) 'INT) (eq (type bottom) 'INT)
+                   (eq (type left) 'INT) (eq (type right) 'INT)
+                   (<= 0 top r bottom) (< bottom nr) (<= 0 left c right) (< right nc)))
+         (setq top nil)
+         (MC:--m11-note 'error "invalid_merge_range" handle MC:--m11-layout (list r c))))
+      (if (and (equal top r) (equal left c))
+        (cond
+          ((/= (vla-GetCellType obj r c) 1)
+           (MC:--m11-note 'skip "non_text_cell" handle MC:--m11-layout (list r c)))
+          (T
+           (setq contents (MC:--ref-data (vlax-invoke-method obj 'GetNumberOfContents r c)))
+           (cond ((= contents 0) (MC:--m11-note 'skip "empty_cell" handle MC:--m11-layout (list r c)))
+                 ((/= contents 1) (MC:--m11-note 'skip "multiple_cell_contents" handle MC:--m11-layout (list r c)))
+                 (T (MC:--m11-emit "TABLE" handle layer (MC:--ref-data (vlax-invoke-method obj 'GetTextString r c 0))
+                      (list (cons 'row r) (cons 'column c) (cons 'cell_range (list top left bottom right)))))))))
+      (setq c (1+ c)))
+    (setq r (1+ r))))
+
+(defun MC:--m11-own-list (objects / obj)
+  (foreach obj objects (setq MC:--m11-owned (cons obj MC:--m11-owned)))
+  objects)
+
+(defun MC:--m11-insert (obj handle / name attrs constants a tag raw entries tags duplicate entry)
+  (if (and (equal MC:--m11-attributes "on") (eq (vla-get-HasAttributes obj) :vlax-true))
+    (progn
+      (setq name (vla-get-EffectiveName obj)
+            constants (MC:--m11-own-list (vlax-invoke obj 'GetConstantAttributes)))
+      (if constants (MC:--m11-note 'skip (if (equal MC:--m11-constants "on") "constant_attributes_skipped"
+                                          "constant_attributes_not_editable")
+                      handle MC:--m11-layout (length constants)))
+      (setq attrs (MC:--m11-own-list (vlax-invoke obj 'GetAttributes)))
+      (foreach a attrs
+        (if (or (vlax-erased-p a) (not (eq (vla-get-Constant a) :vlax-false)))
+          (MC:--m11-note 'skip "noneditable_attribute" handle MC:--m11-layout nil)
+          (progn
+            (setq tag (vla-get-TagString a)
+                  raw (if (eq (vla-get-MTextAttribute a) :vlax-true)
+                        (vla-get-MTextAttributeContent a) (vla-get-TextString a)))
+            (if (or (= tag "") (assoc (strcase tag) tags)) (setq duplicate T))
+            (setq tags (cons (cons (strcase tag) raw) tags)
+                  entries (cons (list (vla-get-Handle a) (vla-get-Layer a) raw tag) entries)))))
+      (if duplicate (MC:--m11-note 'error "ambiguous_attribute_tags" handle MC:--m11-layout nil)
+        (foreach entry (reverse entries)
+          (MC:--m11-emit "ATTRIB" (car entry) (cadr entry) (nth 2 entry)
+            (list (cons 'owner_insert_handle handle) (cons 'block_name name)
+                  (cons 'attribute_tag (nth 3 entry)) (cons 'attributes tags))))))))
+
+(defun MC:--m11-entity (ename / data owner layout handle layer kind obj part chunks block flags)
+  (setq data (entget ename) handle (cdr (assoc 5 data)) kind (cdr (assoc 0 data))
+        layer (cdr (assoc 8 data)) MC:--m11-layout (cdr (assoc 410 data)))
+  (cond
+    ((null data) (MC:--m11-note 'error "erased_or_unavailable" nil nil nil))
+    ((not (and MC:--m11-layout (assoc 330 data)
+               (setq owner (entget (cdr (assoc 330 data))))
+               (equal (cdr (assoc 0 owner)) "BLOCK_RECORD") (assoc 340 owner)
+               (setq layout (entget (cdr (assoc 340 owner))))
+               (equal (cdr (assoc 0 layout)) "LAYOUT")
+               (equal (strcase MC:--m11-layout) (strcase (cdr (assoc 1 (member '(100 . "AcDbLayout") layout))))) ))
+     (MC:--m11-note 'skip "outside_layout_or_unresolved_owner" handle MC:--m11-layout kind))
+    ((equal kind "TEXT") (MC:--m11-emit kind handle layer (cdr (assoc 1 data)) nil))
+    ((equal kind "MTEXT")
+     (if (not (assoc 1 data)) (MC:--m11-note 'error "missing_mtext_content" handle MC:--m11-layout nil)
+       (progn
+         (setq chunks "")
+         (foreach part data (if (= (car part) 3) (setq chunks (strcat chunks (cdr part)))))
+         (MC:--m11-emit kind handle layer (strcat chunks (cdr (assoc 1 data))) nil))))
+    ((and (equal kind "INSERT")
+          (not (and (setq block (tblsearch "BLOCK" (cdr (assoc 2 data))))
+                    (eq (type (setq flags (cdr (assoc 70 block)))) 'INT)
+                    (= 0 (logand flags 28)))))
+     (MC:--m11-note 'skip "external_or_unresolved_insert" handle MC:--m11-layout nil))
+    ((member kind '("ACAD_TABLE" "INSERT"))
+     (setq obj (vlax-ename->vla-object ename) MC:--m11-owned (cons obj MC:--m11-owned))
+     (if (vlax-erased-p obj) (MC:--m11-note 'error "erased_object" handle MC:--m11-layout nil)
+       (if (equal kind "INSERT") (MC:--m11-insert obj handle) (MC:--m11-table obj handle layer))))
+    (T (MC:--m11-note 'skip "unsupported_entity" handle MC:--m11-layout kind))))
+
+(defun MC:--m11-one (ename / MC:--m11-owned MC:--m11-layout MC:--m11-rows caught obj released)
+  (setq caught (vl-catch-all-apply 'MC:--m11-entity (list ename)))
+  (if (vl-catch-all-error-p caught)
+    (progn (setq MC:--m11-rows nil)
+           (MC:--m11-note 'error "entity_read_failure" nil MC:--m11-layout (vl-catch-all-error-message caught))))
+  (foreach obj MC:--m11-owned
+    (setq released (vl-catch-all-apply 'vlax-release-object (list obj)))
+    (if (vl-catch-all-error-p released)
+      (progn (setq MC:--m11-rows nil)
+             (MC:--m11-note 'error "release_failure" nil MC:--m11-layout (vl-catch-all-error-message released)))))
+  (reverse MC:--m11-rows))
+
+(defun MC:--m11-setting (key / e)
+  (setq e (MC:--settings-get MC:*session* key))
+  (if (member (MC:--ref-val e 'status) '("ok" "warning")) (MC:--ref-val e 'value)))
+
+(defun MC:--m11-file-ok (path / fso file attr released ok obj)
+  (setq fso (vl-catch-all-apply 'vlax-create-object (list "Scripting.FileSystemObject")))
+  (if (MC:--workspace-vla-p fso)
+    (progn
+      (setq file (vl-catch-all-apply 'vlax-invoke-method (list fso 'GetFile path)))
+      (if (MC:--workspace-vla-p file)
+        (progn
+          (setq attr (vl-catch-all-apply 'vlax-get-property (list file 'Attributes)))
+          (if (eq (type attr) 'VARIANT) (setq attr (vl-catch-all-apply 'vlax-variant-value (list attr))))
+          (setq ok (and (eq (type attr) 'INT) (>= attr 0) (= 0 (logand attr 1024))))))))
+  (foreach obj (list file fso)
+    (if (MC:--workspace-vla-p obj)
+      (progn (setq released (vl-catch-all-apply 'vlax-release-object (list obj)))
+             (if (vl-catch-all-error-p released) (setq ok nil)))))
+  ok)
+
+(defun MC:--m11-run (approved scope selection / root path MC:--m11-id MC:--m11-attributes MC:--m11-constants
+                       MC:--m11-notes MC:--m11-incomplete set index row rows reason seen ename)
+  (setq root (MC:--dbx-root))
+  (cond
+    ((null root) (setq reason "synthetic_session_required"))
+    ((not (and (setq path (MC:--workspace-lexical-check approved))
+               (equal path (MC:--path-join root "working_drawings\\m11_discovery_test.dwg"))
+               (equal (MC:--lower (vl-string-translate "/" "\\" approved)) path)))
+     (setq reason "explicit_synthetic_working_path_required"))
+    ((not (and (setq MC:--m11-id (MC:--m11-active-id path)) (equal path (car MC:--m11-id))))
+     (setq reason "wrong_active_document"))
+    ((not (and (MC:--workspace-drive-check path) (MC:--workspace-ancestor-check path) (MC:--m11-file-ok path)))
+     (setq reason "working_path_rejected"))
+    (T
+     (if (null scope) (setq scope (MC:--m11-setting "conversion/default_scope")))
+     (setq MC:--m11-attributes (MC:--m11-setting "attributes/process_individual_attributes")
+           MC:--m11-constants (MC:--m11-setting "attributes/skip_constant_attributes"))
+     (cond
+       ((not (and (member MC:--m11-attributes '("on" "off")) (member MC:--m11-constants '("on" "off"))))
+        (setq reason "invalid_attribute_settings"))
+       ((equal scope "SELECTED_OBJECTS")
+        (if (or (null selection) (eq (type selection) 'PICKSET)) (setq set selection)
+          (setq reason "invalid_selection")))
+       ((and (equal scope "ENTIRE_DRAWING") (null selection))
+        (if (equal MC:--m11-id (MC:--m11-active-id path)) (setq set (ssget "_X" '((410 . "*"))))
+          (setq reason "active_document_changed")))
+       (T (setq reason "invalid_scope_or_selection")))
+     (setq index 0)
+     (while (and (null reason) set (< index (sslength set)))
+       (if (not (equal MC:--m11-id (MC:--m11-active-id path))) (setq reason "active_document_changed")
+         (progn
+           (setq ename (ssname set (float index)))
+           (if (not (member ename seen))
+             (progn (setq seen (cons ename seen))
+                    (foreach row (MC:--m11-one ename) (setq rows (cons row rows)))))))
+       (setq index (1+ index)))
+     (if (not (equal MC:--m11-id (MC:--m11-active-id path))) (setq reason "active_document_changed"))))
+  (list (cons 'status (cond (reason "blocked") (MC:--m11-incomplete "incomplete") (T "ok")))
+        (cons 'document MC:--m11-id) (cons 'scope scope) (cons 'observations (if (null reason) (reverse rows)))
+        (cons 'diagnostics (if reason (list (list (cons 'reason reason))) (reverse MC:--m11-notes)))
+        (cons 'confidential_production_authorized nil) (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+        (cons 'reference_data_ready nil) (cons 'conversion_ready nil)))
+
+(defun MC:discover-active (approved-working-path scope selection / result)
+  (setq result (vl-catch-all-apply 'MC:--m11-run (list approved-working-path scope selection)))
+  (if (vl-catch-all-error-p result)
+    (list (cons 'status "error") (cons 'diagnostics (list (list (cons 'reason "discovery_exception")
+                 (cons 'detail (vl-catch-all-error-message result))))) (cons 'observations nil)
+          (cons 'confidential_production_authorized nil) (cons 'integrity_verified nil) (cons 'reference_processing_allowed nil)
+          (cons 'reference_data_ready nil) (cons 'conversion_ready nil)) result))
+
+;;; Native fixture diagnostic; selects one already discovered entity in memory.
+(defun MC:discovery-self-test (approved / run before checks rows row raw kind plain rich attr cell saved selected
+                                      denied gate forbidden constants empty unsupported)
+  (setq before (getvar "DBMOD") run (MC:discover-active approved "ENTIRE_DRAWING" nil)
+        rows (MC:--ref-val run 'observations) cell 0)
+  (foreach row rows
+    (setq raw (MC:--ref-val row 'raw_text) kind (MC:--ref-val row 'entity_type))
+    (cond ((and (equal kind "TEXT") (equal raw "M11-TEXT")) (setq plain row))
+          ((and (equal kind "MTEXT") (vl-string-search "M11-FIRST" raw)
+                (vl-string-search "\\P" raw) (vl-string-search "M11-LAST" raw)) (setq rich T))
+          ((and (equal kind "ATTRIB") (equal raw "M11-EDIT")
+                (equal (MC:--ref-val row 'attribute_tag) "M11TAG")
+                (not (equal (MC:--ref-val row 'handle) (MC:--ref-val row 'owner_insert_handle)))
+                (MC:--ref-val row 'owner_insert_handle)
+                (equal (MC:--ref-val row 'attributes) '(("M11TAG" . "M11-EDIT")))) (setq attr T))
+          ((and (equal kind "TABLE") (equal raw "M11-MERGED")
+                (setq saved (MC:--ref-val row 'cell_range)) (< (cadr saved) (nth 3 saved)))
+           (setq cell (1+ cell))))
+    (if (member raw '("M11-STATIC" "M11-CONSTANT")) (setq forbidden T)))
+  (foreach row (MC:--ref-val run 'diagnostics)
+    (setq raw (MC:--ref-val row 'reason))
+    (cond ((equal raw "constant_attributes_skipped") (setq constants T))
+          ((member raw '("empty_text" "empty_cell")) (setq empty T))
+          ((equal raw "unsupported_entity") (setq unsupported T))))
+  (if (and plain (equal (MC:--ref-val run 'document) (MC:--m11-active-id (car (MC:--ref-val run 'document)))))
+    (setq selected (MC:discover-active approved "SELECTED_OBJECTS"
+                     (ssadd (handent (MC:--ref-val plain 'handle))))))
+  (setq denied (MC:discover-active nil "ENTIRE_DRAWING" nil)
+        checks (list (list 'discovery (equal (MC:--ref-val run 'status) "ok"))
+                     (list 'text (if plain T)) (list 'mtext rich) (list 'editable_attribute attr)
+                     (list 'constant_excluded (and constants (not forbidden)))
+                     (list 'merged_once (= cell 1)) (list 'empty_cell empty) (list 'unsupported unsupported)
+                     (list 'selected_text (and plain (equal (MC:--ref-val selected 'observations) (list plain))))
+                     (list 'approval_required (equal (MC:--ref-val denied 'status) "blocked"))
+                     (list 'dbmod_preserved (= before (getvar "DBMOD")))))
+  (foreach gate '(confidential_production_authorized integrity_verified reference_processing_allowed reference_data_ready conversion_ready)
+    (setq checks (cons (list gate (equal (assoc gate run) (cons gate nil))) checks)))
+  (mapcar '(lambda (x) (list (car x) (if (cadr x) 'PASS 'FAIL))) checks))
+
 (defun MC:objectdbx-self-test ( / item result cases failures)
   (foreach item (MC:--dbx-files)
     (setq result (MC:objectdbx-synthetic-open (car item)))
@@ -5848,7 +6079,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M10 synthetic component classification")
+                            " - Stage 3.4 M11 synthetic working-drawing discovery")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -5964,5 +6195,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M10 synthetic component classification) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M11 synthetic working-drawing discovery) loaded. Command: MC")
 (princ)

@@ -35,6 +35,37 @@ DESIGNATIONS USED
   TEST-ASTM-003 appears twice in the ASTM data -> duplicate key test
 
 RULES FOR SYNTHETIC FILES
+  M11 active working-drawing discovery:
+  - (MC:discover-active approved-working-path scope selection) requires an
+    initialized synthetic session. Supplying the independently known absolute
+    path is explicit, per-call approval for the nonconfidential working DWG.
+    The sole allowed path relative to Tests/Synthetic_Data is
+    Working_Drawings/M11_Discovery_Test.dwg. Create it yourself from a blank
+    drawing. Never put office/reference content there. No file is opened.
+  - Scope is "ENTIRE_DRAWING", "SELECTED_OBJECTS", or nil for the resolved
+    M04 default. Supply nil for the entire drawing or a caller-created pickset
+    for selected top-level layout entities. Selected scope plus nil is empty.
+    Select the INSERT for its editable attributes. No block definition or
+    external reference is traversed. Constant attributes are never editable.
+  - Result fields include status, document identity, scope, observations and
+    diagnostics. A changed document discards the scan. An entity read or COM
+    release failure produces incomplete status. Inspect diagnostics before
+    consuming results. No M10 classification or M12 planning occurs.
+  - Observations preserve raw text, handle, layout and layer. TABLE indices
+    and inclusive cell_range (top,left,bottom,right) are zero-based; only the
+    anchor of a single-content text cell is emitted. ATTRIB observations carry
+    their own handle and layer plus owner_insert_handle, block_name, attribute_tag
+    and the owning insert's editable attributes map. Table cells in a working
+    drawing are not assumed to be matched reference-schema fields.
+  - (MC:discovery-self-test approved-working-path) checks an operator-created
+    fixture and returns compact PASS/FAIL rows. Use one TEXT M11-TEXT; a single
+    MTEXT with paragraphs M11-FIRST and M11-LAST; a native TABLE with two
+    horizontally merged cells containing M11-MERGED and another empty cell;
+    a LINE; and one inserted local block containing static TEXT M11-STATIC,
+    editable attribute M11TAG=M11-EDIT and a constant attribute M11-CONSTANT.
+    Save before testing. Use the default on/on attribute settings.
+    Identity and reparse checks do not prove physical locality or atomicity.
+
   M10 in-memory classifier (M11 discovery integration contract):
   - (MC:component-classify observation) consumes an alist and the current
     initialized synthetic session's M03-validated component rules and schema.
