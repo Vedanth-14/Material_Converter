@@ -58,20 +58,18 @@ RULES FOR SYNTHETIC FILES
     and the owning insert's editable attributes map. Table cells in a working
     drawing are not assumed to be matched reference-schema fields.
   - ActiveX does not expose a table content count. M11 checks IsEmpty,
-    GetCellType and GetContentType, reads content index 0, then probes index 1
-    for diagnostics. A failing index-1 call cannot reliably distinguish one
-    content from a COM call failure, so M11 reports content_multiplicity_unverified
-    and blocks that cell. A successful index-1 read reports multiple_cell_contents.
-    Both diagnostics include TABLE handle and zero-based (row,column). This
-    preserves the single-content acceptance gate until a native diagnostic
-    establishes a reliable count method.
+    GetCellType and GetContentType, then reads candidate display text with GetText.
+    A nonempty text/value cell is returned with content_multiplicity_verified=nil,
+    write_eligible=nil and diagnostic=content_multiplicity_unverified. The warning
+    includes TABLE handle and zero-based (row,column). Candidate discovery never
+    establishes that a cell is safe to modify. M12/M14/M15 must refuse to modify
+    any TABLE cell whose content multiplicity remains unverified.
   - Focused native probe after selecting the approved synthetic TABLE:
     `(setq m11table (vlax-ename->vla-object (car (entsel "\\nSelect synthetic TABLE: "))))`
     then evaluate `(list (vlax-invoke-method m11table 'IsEmpty 0 0)
     (vlax-invoke-method m11table 'GetCellType 0 0)
     (vlax-invoke-method m11table 'GetContentType 0 0)
-    (vlax-invoke-method m11table 'GetTextString 0 0 0)
-    (vl-catch-all-apply 'vlax-invoke-method (list m11table 'GetTextString 0 0 1)))`.
+    (vlax-invoke-method m11table 'GetText 0 0))`.
   - (MC:discovery-self-test approved-working-path) checks an operator-created
     fixture and returns compact PASS/FAIL rows. Use one TEXT M11-TEXT; a single
     MTEXT with paragraphs M11-FIRST and M11-LAST; a native TABLE with two

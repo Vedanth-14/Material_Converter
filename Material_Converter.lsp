@@ -4796,8 +4796,9 @@
 ;;; ActiveX exposes IsEmpty, GetCellType, GetContentType and GetTextString.
 ;;; It exposes no content-count method. Index 1 probing is diagnostic only:
 ;;; ActiveX error does not reliably distinguish one content from call failure.
-(defun MC:--m11-table (obj handle layer / nr nc r c merged top bottom left right empty cell-type content-type
-                         first second detail)
+;;; GetText returns the display text. ActiveX does not expose a content count,
+;;; so candidate discovery explicitly leaves write eligibility unresolved.
+(defun MC:--m11-table (obj handle layer / nr nc r c merged top bottom left right empty cell-type content-type text)
   (setq nr (vla-get-Rows obj) nc (vla-get-Columns obj) r 0)
   (repeat nr
     (setq c 0)
@@ -4837,19 +4838,22 @@
                 (MC:--m11-note 'skip "non_text_or_non_value_cell" handle MC:--m11-layout
                                (list (list r c) cell-type content-type)))
                (T
-                (setq first (vl-catch-all-apply 'vlax-invoke-method (list obj 'GetTextString r c 0)))
-                (if (vl-catch-all-error-p first)
+                (setq text (vl-catch-all-apply 'vlax-invoke-method (list obj 'GetText r c)))
+                (if (vl-catch-all-error-p text)
                   (MC:--m11-note 'error "table_text_query_failed" handle MC:--m11-layout
-                    (list (list r c) (vl-catch-all-error-message first)))
+                    (list (list r c) (vl-catch-all-error-message text)))
                   (progn
-                    (setq second (vl-catch-all-apply 'vlax-invoke-method (list obj 'GetTextString r c 1))
-                          detail (if (vl-catch-all-error-p second)
-                            (vl-catch-all-error-message second) second))
-                    (MC:--m11-note 'error
-                      (if (vl-catch-all-error-p second) "content_multiplicity_unverified" "multiple_cell_contents")
-                      handle MC:--m11-layout
-                      (list (list r c) "GetTextString index 1 is diagnostic only; the ActiveX API does not expose a content count"
-                            detail))))))))))
+                    (setq text (MC:--ref-data text))
+                    (MC:--m11-note 'warning "content_multiplicity_unverified" handle MC:--m11-layout
+                      (list (list r c) "GetText candidate only; write eligibility is not established"))
+                    (MC:--m11-emit "TABLE" handle layer text
+                      (list (cons 'row r) (cons 'column c)
+                            (cons 'cell_range (list top left bottom right))
+                            (cons 'content_type content-type)
+                            (cons 'content_multiplicity_verified nil)
+                            (cons 'write_eligible nil)
+                            (cons 'diagnostic "content_multiplicity_unverified"))))))))))
+      )
       (setq c (1+ c)))
     (setq r (1+ r)))
 )
@@ -4998,7 +5002,7 @@
 
 ;;; Native fixture diagnostic; selects one already discovered entity in memory.
 (defun MC:discovery-self-test (approved / run before checks rows row raw kind plain rich attr cell saved selected
-                                      denied gate forbidden constants empty unsupported table-blocked table-count diag)
+                                      denied gate forbidden constants empty unsupported table-blocked table-count diag table-row)
   (setq before (getvar "DBMOD") run (MC:discover-active approved "ENTIRE_DRAWING" nil)
         rows (MC:--ref-val run 'observations) cell 0)
   (foreach row rows
@@ -5012,8 +5016,11 @@
                 (MC:--ref-val row 'owner_insert_handle)
                 (equal (MC:--ref-val row 'attributes) '(("M11TAG" . "M11-EDIT")))) (setq attr T))
           ((and (equal kind "TABLE") (equal raw "M11-MERGED")
-                (setq saved (MC:--ref-val row 'cell_range)) (< (cadr saved) (nth 3 saved)))
-           (setq cell (1+ cell))))
+                (setq saved (MC:--ref-val row 'cell_range)) (< (cadr saved) (nth 3 saved))
+                (equal (assoc 'content_multiplicity_verified row) '(content_multiplicity_verified))
+                (equal (assoc 'write_eligible row) '(write_eligible))
+                (equal (MC:--ref-val row 'diagnostic) "content_multiplicity_unverified"))
+           (setq cell (1+ cell) table-row row)))
     (if (member raw '("M11-STATIC" "M11-CONSTANT")) (setq forbidden T)))
   (foreach row (MC:--ref-val run 'diagnostics)
     (setq raw (MC:--ref-val row 'reason))
@@ -5023,16 +5030,19 @@
           ((equal raw "content_multiplicity_unverified")
            (setq table-blocked T)
            (if (and (MC:--str-p (MC:--ref-val row 'handle))
-                    (equal (car (MC:--ref-val row 'detail)) '(0 0)))
+                    (equal (MC:--ref-val row 'handle) (MC:--ref-val table-row 'handle))
+                    (equal (car (MC:--ref-val row 'detail))
+                           (list (MC:--ref-val table-row 'row) (MC:--ref-val table-row 'column))))
              (setq diag T)))))
   (if (and plain (equal (MC:--ref-val run 'document) (MC:--m11-active-id (car (MC:--ref-val run 'document)))))
     (setq selected (MC:discover-active approved "SELECTED_OBJECTS"
                      (ssadd (handent (MC:--ref-val plain 'handle))))))
   (setq denied (MC:discover-active nil "ENTIRE_DRAWING" nil)
-        checks (list (list 'discovery (member (MC:--ref-val run 'status) '( "ok" "incomplete")))
+        checks (list (list 'discovery (equal (MC:--ref-val run 'status) "ok"))
                      (list 'text (if plain T)) (list 'mtext rich) (list 'editable_attribute attr)
                      (list 'constant_excluded (and constants (not forbidden)))
-                     (list 'multiplicity_unverified (and table-blocked diag (null (vl-remove-if '(lambda (x) (equal (MC:--ref-val x 'entity_type) "TABLE")) rows))))
+                     (list 'merged_candidate_once (and (= cell 1) table-row))
+                     (list 'multiplicity_unverified (and table-blocked diag))
                      (list 'empty_cell empty) (list 'unsupported unsupported)
                      (list 'selected_text (and plain (equal (MC:--ref-val selected 'observations) (list plain))))
                      (list 'approval_required (equal (MC:--ref-val denied 'status) "blocked"))
