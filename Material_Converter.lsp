@@ -2,7 +2,7 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M12 foundation and synthetic reference inspection.
+;;; STAGE 3.4 - M00-M13 foundation and synthetic reference inspection.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
@@ -20,6 +20,7 @@
 ;;;
 ;;;   M11 Read-only discovery in an explicitly approved synthetic working drawing
 ;;;   M12 Synthetic conversion previews; no approval or execution authorization
+;;;   M13 DCL synthetic review receipts; all operational gates remain nil
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -39,7 +40,7 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   production reference access, DCL dialogs (M13), writers (M14), transactions (M15),
+;;;   production reference access, writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
 ;;;   M06 opens only digest-checked synthetic inputs. Production reference
 ;;;   processing and drawing conversion remain unauthorized and disabled.
@@ -5364,6 +5365,426 @@
   (reverse results))
 
 
+
+;;; M13 - synthetic review receipts only; never writer/execution authorization.
+(defun MC:--m13-domains ()
+  '(("direction" "EN_TO_ASTM" "ASTM_TO_EN" "EN_TO_ASME" "ASME_TO_EN")
+    ("material" "STAINLESS" "CARBON" "ALL")
+    ("component" "PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS" "ALL")
+    ("scope" "ENTIRE_DRAWING" "SELECTED_OBJECTS")
+    ("mode" "REVIEW_ALL" "REVIEW_INDIVIDUALLY")))
+
+(defun MC:--m13-options-p (options / domain ok)
+  (setq ok (and (MC:--m10-map-ok options) (= (length options) 5)))
+  (foreach domain (if ok (MC:--m13-domains))
+    (if (not (member (MC:--ref-val options (car domain)) (cdr domain))) (setq ok nil)))
+  ok)
+
+(defun MC:--m13-defaults ()
+  (list (cons "direction" (MC:--m11-setting "conversion/default_direction"))
+        (cons "material" (MC:--m11-setting "conversion/default_material_category"))
+        (cons "component" (MC:--m11-setting "conversion/default_component_category"))
+        (cons "scope" (MC:--m11-setting "conversion/default_scope"))
+        (cons "mode" (cond ((equal (MC:--m11-setting "conversion/default_mode") "CONVERT_ALL") "REVIEW_ALL")
+                           ((equal (MC:--m11-setting "conversion/default_mode") "REVIEW_INDIVIDUALLY") "REVIEW_INDIVIDUALLY")))))
+
+(defun MC:--m13-safe-p (plan / gate ok)
+  (setq ok (and (MC:--session-alist-p plan) (equal (MC:--ref-val plan 'status) "preview")
+                (null (MC:--ref-val plan 'errors))))
+  (foreach gate (if ok '(confidential_production_authorized integrity_verified reference_processing_allowed
+                  reference_data_ready conversion_ready execution_authorized))
+    (if (not (equal (assoc gate plan) (cons gate nil))) (setq ok nil)))
+  ok)
+
+(defun MC:--m13-eligible-p (row / occurrence ok)
+  (setq ok (and (MC:--session-alist-p row)
+                (equal (MC:--ref-val row 'eligibility) "preview_only")
+                (null (MC:--ref-val row 'reason))
+                (MC:--str-p (MC:--ref-val row 'proposed_text))
+                (> (strlen (MC:--ref-val row 'proposed_text)) 0)
+                (MC:--str-p (MC:--ref-val row 'original_raw_text))
+                (member (MC:--ref-val (MC:--ref-val row 'observation) 'entity_type) '("TEXT" "MTEXT" "ATTRIB"))
+                (MC:--proper-list-p (MC:--ref-val row 'occurrences))
+                (MC:--ref-val row 'occurrences)
+                (null (MC:--ref-val row 'write_eligible))
+                (null (MC:--ref-val row 'execution_authorized))))
+  (foreach occurrence (if ok (MC:--ref-val row 'occurrences))
+    (if (not (and (member (MC:--ref-val (MC:--ref-val occurrence 'matching) 'status) '("AUTO" "MANUAL"))
+                  (eq (MC:--ref-val (MC:--m12-source (MC:--ref-val occurrence 'matching)) 'verified) T)
+                  (MC:--m12-target (MC:--ref-val occurrence 'matching))
+                  (member (MC:--ref-val (MC:--ref-val occurrence 'classification) 'category)
+                          '("PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS"))))
+      (setq ok nil)))
+  (if ok T))
+
+(defun MC:--m13-result (status plan options decisions error / index accepted item)
+  (setq index 0)
+  (foreach item decisions
+    (if (equal item "accept") (setq accepted (cons index accepted)))
+    (setq index (1+ index)))
+  (list (cons 'status status) (cons 'plan plan) (cons 'options options)
+        (cons 'snapshot (vl-prin1-to-string (list plan options)))
+        (cons 'decisions decisions) (cons 'errors (if error (list error)))
+        (cons 'accepted_indices (if (equal status "reviewed") (reverse accepted)))
+        (cons 'synthetic_review_approved (if (and (equal status "reviewed") accepted) T))
+        '(confidential_production_authorized) '(integrity_verified) '(reference_processing_allowed)
+        '(reference_data_ready) '(conversion_ready) '(execution_authorized)))
+
+(defun MC:--m13-new (plan options / row decisions)
+  (if (and (MC:--m13-safe-p plan) (MC:--m13-options-p options)
+           (equal (MC:--ref-val plan 'direction) (MC:--ref-val options "direction"))
+           (equal (MC:--ref-val plan 'scope) (MC:--ref-val options "scope"))
+           (MC:--proper-list-p (MC:--ref-val plan 'preview)))
+    (progn
+      (foreach row (MC:--ref-val plan 'preview) (setq decisions (cons "pending" decisions)))
+      (MC:--m13-result "reviewing" plan options decisions nil))
+    (MC:--m13-result "invalidated" nil options nil "invalid_plan_or_options")))
+
+;;; Exact serialization is an equality snapshot, NOT a cryptographic signature.
+(defun MC:--m13-transition (state plan options action index / rows decisions result n item eligible invalid)
+  (setq rows (MC:--ref-val plan 'preview) decisions (MC:--ref-val state 'decisions))
+  (cond
+    ((equal action "cancel") (MC:--m13-result "cancelled" nil options nil nil))
+    ((not (and (equal (MC:--ref-val state 'status) "reviewing")
+                (MC:--m13-safe-p plan) (MC:--m13-options-p options)
+                (equal (MC:--ref-val state 'snapshot) (vl-prin1-to-string (list plan options)))
+                (MC:--proper-list-p decisions) (= (length decisions) (length rows))))
+     (MC:--m13-result "invalidated" nil options nil "stale_or_modified_plan_or_options"))
+    ((member action '("accept" "skip"))
+     (if (not (and (eq (type index) 'INT) (>= index 0) (< index (length rows))
+                   (or (equal action "skip") (MC:--m13-eligible-p (nth index rows)))))
+       (MC:--m13-result "reviewing" plan options decisions "proposal_not_eligible")
+       (progn
+         (setq n 0)
+         (foreach item decisions
+           (setq result (cons (if (= n index) action item) result) n (1+ n)))
+         (MC:--m13-result "reviewing" plan options (reverse result) nil))))
+    ((and (equal action "all") (equal (MC:--ref-val options "mode") "REVIEW_ALL"))
+     (foreach item rows (setq result (cons (if (MC:--m13-eligible-p item) "accept" "skip") result)))
+     (MC:--m13-result "reviewing" plan options (reverse result) nil))
+    ((equal action "finish")
+     (setq n 0)
+     (foreach item decisions
+       (if (or (not (member item '("accept" "skip")))
+               (and (equal item "accept") (not (MC:--m13-eligible-p (nth n rows))))) (setq invalid T))
+       (setq n (1+ n)))
+     (if invalid (MC:--m13-result "reviewing" plan options decisions "review_each_proposal_or_skip")
+       (MC:--m13-result (if rows "reviewed" "empty") plan options decisions nil)))
+    (T (MC:--m13-result "reviewing" plan options decisions "invalid_review_action"))))
+
+;;; Display is derived from the actual M12 row; full untruncated values stay in plan.
+(defun MC:--m13-detail (row / lines hit source observation)
+  (setq observation (MC:--ref-val row 'observation)
+        lines (list
+          (strcat "Object: " (vl-prin1-to-string (list (MC:--ref-val observation 'entity_type)
+                      (MC:--ref-val observation 'handle) (MC:--ref-val observation 'layout))))
+          (strcat "Original: " (vl-prin1-to-string (MC:--ref-val row 'original_raw_text)))
+          (strcat "Proposed: " (vl-prin1-to-string (MC:--ref-val row 'proposed_text)))
+          (strcat "Component: " (vl-prin1-to-string (MC:--ref-val row 'component_categories)))
+          (strcat "Material class: " (vl-prin1-to-string (MC:--ref-val row 'material_classes)))
+          (strcat "Eligibility: " (vl-prin1-to-string (MC:--ref-val row 'eligibility)))
+          (strcat "Reason: " (vl-prin1-to-string (MC:--ref-val row 'reason)))))
+  (foreach hit (MC:--ref-val row 'occurrences)
+    (setq source (MC:--m12-source (MC:--ref-val hit 'matching))
+          lines (append lines
+             (list (strcat "Match: " (vl-prin1-to-string (MC:--ref-val (MC:--ref-val hit 'matching) 'status)))
+                   (strcat "Component path: " (vl-prin1-to-string (MC:--ref-val source 'component_path)))
+                   (strcat "Parent: " (vl-prin1-to-string (MC:--ref-val source 'parent_component)))
+                   (strcat "Child: " (vl-prin1-to-string (MC:--ref-val source 'child_component)))
+                   (strcat "Match diagnostics: " (vl-prin1-to-string (MC:--ref-val (MC:--ref-val hit 'matching) 'diagnostics)))
+                   (strcat "Warnings: " (vl-prin1-to-string (MC:--ref-val (MC:--ref-val hit 'matching) 'warnings)))))))
+  lines)
+
+(defun MC:--m13-populate (key values / value)
+  (start_list key)
+  (foreach value values (add_list value))
+  (end_list))
+
+(defun MC:--m13-show (/ rows row good blocked accepted skipped item)
+  (setq rows (MC:--ref-val MC:--ui-plan 'preview) good 0 blocked 0 accepted 0 skipped 0
+        row (nth MC:--ui-index rows))
+  (foreach item rows (if (MC:--m13-eligible-p item) (setq good (1+ good)) (setq blocked (1+ blocked))))
+  (foreach item (MC:--ref-val MC:--ui-state 'decisions)
+    (cond ((equal item "accept") (setq accepted (1+ accepted))) ((equal item "skip") (setq skipped (1+ skipped)))))
+  (set_tile "counts" (strcat "Total " (itoa (length rows)) " | Eligible " (itoa good) " | Blocked " (itoa blocked)
+                             " | Accepted " (itoa accepted) " | Skipped " (itoa skipped)))
+  (MC:--m13-populate "details" (MC:--m13-wrap (if row (MC:--m13-detail row) '("Build a preview to inspect proposals."))))
+  (mode_tile "accept_one" (if (MC:--m13-eligible-p row) 0 1))
+  (mode_tile "skip_one" (if row 0 1))
+  (mode_tile "previous" (if (> MC:--ui-index 0) 0 1))
+  (mode_tile "next" (if (< MC:--ui-index (1- (length rows))) 0 1))
+  (mode_tile "accept_all" (if (and rows (equal (MC:--ref-val MC:--ui-options "mode") "REVIEW_ALL")) 0 1))
+  (mode_tile "finish" (if MC:--ui-plan 0 1)))
+
+(defun MC:--m13-read-options (/ domain value index options ok)
+  (setq ok T)
+  (foreach domain (MC:--m13-domains)
+    (setq value (get_tile (car domain)))
+    (if (and (MC:--str-p value) (MC:--digits-p value)
+             (<= (strlen value) 2) (< (setq index (atoi value)) (length (cdr domain))))
+      (setq options (cons (cons (car domain) (nth index (cdr domain))) options))
+      (setq ok nil)))
+  (if ok (reverse options)))
+
+;;; All action expressions are fixed strings. Callback failures cancel the review.
+(defun MC:--m13-event (action value)
+  (cond
+    ((equal action "select")
+     (if (and (MC:--digits-p value) (< (strlen value) 9)
+              (< (atoi value) (length (MC:--ref-val MC:--ui-plan 'preview))))
+       (setq MC:--ui-index (atoi value)))
+     (MC:--m13-show))
+    ((equal action "options")
+     (setq MC:--ui-options (MC:--m13-read-options) MC:--ui-plan nil MC:--ui-state nil MC:--ui-index 0)
+     (if MC:--ui-options (done_dialog 10)
+       (progn (setq MC:--ui-error "invalid_dialog_options") (done_dialog 0))))
+    (T (done_dialog (atoi action)))))
+
+(defun MC:--m13-action (action value / caught)
+  (setq caught (vl-catch-all-apply 'MC:--m13-event (list action value)))
+  (if (vl-catch-all-error-p caught)
+    (progn (setq MC:--ui-error (MC:--exception-message "M13 callback" caught)) (done_dialog 0))))
+
+(defun MC:--m13-build (approved selection records schema pairs options / scan opts key result identity)
+  (setq opts (MC:--m08-settings))
+  (foreach key '("matching/allow_ambiguous_autoconvert" "matching/allow_unmatched_autoconvert")
+    (if (not (equal (MC:--m11-setting key) "off")) (setq opts nil)))
+  (if (not (and opts (MC:--m13-options-p options)))
+    (MC:--m13-result "error" nil options nil "invalid_session_or_options")
+    (progn
+      (setq scan (MC:discover-active approved (MC:--ref-val options "scope") selection)
+            result (MC:--m12-plan scan records schema pairs (MC:--session-cfg MC:*session* 'component_rules) opts
+                       (MC:--ref-val options "direction") (MC:--ref-val options "material") (MC:--ref-val options "component")))
+      (if (equal (MC:--ref-val result 'status) "preview")
+        (progn
+          (setq identity (MC:--m11-active-id (car (MC:--ref-val result 'document))))
+          (if (not (and identity (equal identity (MC:--ref-val result 'document))))
+            (setq result (MC:--m13-result "error" nil options nil "active_document_changed")))))
+      result)))
+
+(defun MC:--m13-loop (id approved records schema pairs / MC:--ui-options MC:--ui-plan MC:--ui-state MC:--ui-index
+                     MC:--ui-error code domain labels values index item rows selection check fresh result running)
+  (setq MC:--ui-options (MC:--m13-defaults) MC:--ui-index 0 running T)
+  (if (not (MC:--m13-options-p MC:--ui-options)) (setq running nil MC:--ui-error "invalid_initial_options"))
+  (while running
+    (if (not (new_dialog "MC_Main" id)) (setq running nil MC:--ui-error "new_dialog_failed")
+      (progn
+        (setq labels '(("EN to ASTM" "ASTM to EN" "EN to ASME" "ASME to EN")
+                       ("Stainless steel" "Carbon steel" "All")
+                       ("Plates" "Flanges" "Fasteners (nuts and bolts)" "Pipes and bars" "Fittings" "All")
+                       ("Entire drawing" "Selected objects") ("Review all proposals" "Review individually"))
+              index 0)
+        (foreach domain (MC:--m13-domains)
+          (MC:--m13-populate (car domain) (nth index labels))
+          (setq values (cdr domain))
+          (set_tile (car domain) (itoa (- (length values) (length (member (MC:--ref-val MC:--ui-options (car domain)) values)))))
+          (action_tile (car domain) "(MC:--m13-action \"options\" $value)")
+          (setq index (1+ index)))
+        (setq rows nil index 0)
+        (foreach item (MC:--ref-val MC:--ui-plan 'preview)
+          (setq rows (cons (strcat (itoa (1+ index)) " | "
+                            (vl-princ-to-string (MC:--ref-val (MC:--ref-val item 'observation) 'handle)) " | "
+                            (vl-princ-to-string (MC:--ref-val item 'eligibility)) " | "
+                            (vl-princ-to-string (nth index (MC:--ref-val MC:--ui-state 'decisions)))) rows)
+                index (1+ index)))
+        (MC:--m13-populate "proposals" (reverse rows))
+        (if rows (set_tile "proposals" (itoa MC:--ui-index)))
+        (set_tile "message" (if MC:--ui-error MC:--ui-error
+                            (if (MC:--ref-val MC:--ui-state 'errors)
+                              (vl-princ-to-string (MC:--ref-val MC:--ui-state 'errors)) "Synthetic review only. No drawing changes.")))
+        (action_tile "proposals" "(MC:--m13-action \"select\" $value)")
+        (action_tile "preview" "(MC:--m13-action \"2\" \"\")")
+        (action_tile "accept_one" "(MC:--m13-action \"3\" \"\")")
+        (action_tile "skip_one" "(MC:--m13-action \"4\" \"\")")
+        (action_tile "previous" "(MC:--m13-action \"5\" \"\")")
+        (action_tile "next" "(MC:--m13-action \"6\" \"\")")
+        (action_tile "finish" "(MC:--m13-action \"7\" \"\")")
+        (action_tile "accept_all" "(MC:--m13-action \"8\" \"\")")
+        (action_tile "cancel" "(MC:--m13-action \"0\" \"\")")
+        (MC:--m13-show)
+        (setq code (start_dialog))
+        (cond
+          ((= code 0) (setq running nil result (MC:--m13-result "cancelled" nil MC:--ui-options nil MC:--ui-error)))
+          ((= code 10) (setq selection nil))
+          ((= code 2)
+           (setq MC:--ui-plan nil MC:--ui-state nil MC:--ui-index 0 MC:--ui-error nil selection nil)
+           ;; M11 validates the approved document before interactive selection.
+           (setq check (MC:discover-active approved "SELECTED_OBJECTS" nil))
+           (if (not (equal (MC:--ref-val check 'status) "ok"))
+             (setq MC:--ui-error (vl-princ-to-string (MC:--ref-val check 'diagnostics)))
+             (progn
+               (if (equal (MC:--ref-val MC:--ui-options "scope") "SELECTED_OBJECTS") (setq selection (ssget)))
+               (setq fresh (MC:--m13-build approved selection records schema pairs MC:--ui-options))
+               (if (MC:--m13-safe-p fresh)
+                 (setq MC:--ui-plan fresh MC:--ui-state (MC:--m13-new fresh MC:--ui-options))
+                 (setq MC:--ui-error (vl-princ-to-string (MC:--ref-val fresh 'errors)))))))
+          ((member code '(3 4 8))
+           (setq MC:--ui-state (MC:--m13-transition MC:--ui-state MC:--ui-plan MC:--ui-options
+                                  (cond ((= code 3) "accept") ((= code 4) "skip") (T "all")) MC:--ui-index)))
+          ((= code 5) (setq MC:--ui-index (max 0 (1- MC:--ui-index))))
+          ((= code 6) (setq MC:--ui-index (max 0 (min (1+ MC:--ui-index) (1- (length (MC:--ref-val MC:--ui-plan 'preview)))))))
+          ((= code 7)
+           ;; Re-read through M11/M12 before issuing a receipt, never through writers.
+           (setq fresh (MC:--m13-build approved selection records schema pairs MC:--ui-options)
+                 MC:--ui-state (MC:--m13-transition MC:--ui-state fresh MC:--ui-options "finish" 0))
+           (if (member (MC:--ref-val MC:--ui-state 'status) '("reviewed" "empty"))
+             (setq result MC:--ui-state running nil)
+             (if (equal (MC:--ref-val MC:--ui-state 'status) "invalidated")
+               (setq MC:--ui-plan nil MC:--ui-error "Plan changed. Build a new preview."))))
+          (T (setq MC:--ui-error "unexpected_dialog_result" running nil))))))
+  (if result result (MC:--m13-result "error" nil MC:--ui-options nil MC:--ui-error)))
+
+(defun MC:review-conversion (approved records schema pairs / id result cleanup path)
+  (if (not (MC:--binary-ready-p MC:*session*))
+    (MC:--m13-result "blocked" nil nil nil "synthetic_session_required")
+    (progn
+      (setq path (MC:--ref-val (MC:--ref-val MC:*session* 'paths) 'dcl)
+            id (vl-catch-all-apply 'load_dialog (list path)))
+      (if (or (vl-catch-all-error-p id) (not (eq (type id) 'INT)) (< id 0))
+        (MC:--m13-result "error" nil nil nil "dcl_load_failed")
+        (progn
+          (setq result (vl-catch-all-apply 'MC:--m13-loop (list id approved records schema pairs))
+                cleanup (vl-catch-all-apply 'unload_dialog (list id)))
+          (cond ((vl-catch-all-error-p cleanup) (MC:--m13-result "error" nil nil nil "dcl_cleanup_failed"))
+                ((vl-catch-all-error-p result)
+                 (MC:--m13-result "error" nil nil nil (MC:--exception-message "M13 review" result)))
+                (T result)))))))
+
+
+;;; Validity means an exact synthetic review receipt, never operational permission.
+(defun MC:review-valid-p (receipt plan options / checked)
+  (if (and (MC:--session-alist-p receipt) (equal (MC:--ref-val receipt 'status) "reviewed"))
+    (progn
+      (setq checked (vl-catch-all-apply 'MC:--m13-transition
+                      (list (MC:--assoc-set receipt 'status "reviewing") plan options "finish" 0)))
+      (if (and (not (vl-catch-all-error-p checked)) (equal checked receipt)) T))))
+
+(defun MC:--m13-wrap (lines / line result)
+  (foreach line lines
+    (while (> (strlen line) 96)
+      (setq result (cons (substr line 1 96) result) line (strcat "  " (substr line 97))))
+    (setq result (cons line result)))
+  (reverse result))
+
+
+;;; Fictional in-memory integration only. Never used as the GUI's data source.
+(defun MC:--m13-test-plan (direction / us id cols schema source target records rules opts scan)
+  (setq us (if (member direction '("EN_TO_ASME" "ASME_TO_EN")) "ASME" "ASTM") id (MC:--lower us)
+        cols '(("column_mode" "index") ("designation" "1") ("cross_ref" "2"))
+        schema (list '(status . "ok")
+          (cons 'sections
+            (list '((name . "meta") (kv ("data_class" "synthetic") ("status" "test_only")))
+                  '((name . "reference_set:en") (kv ("enabled" "on") ("side" "EN") ("material_class" "carbon")))
+                  (list (cons 'name (strcat "reference_set:" id))
+                        (cons 'kv (list '("enabled" "on") (list "side" us) '("material_class" "carbon"))))
+                  (list '(name . "columns:en") (cons 'kv cols))
+                  (list (cons 'name (strcat "columns:" id)) (cons 'kv cols))
+                  '((name . "manual_pairing") (kv ("enabled" "on") ("allow_free_text_override" "off") ("conflict_policy" "flag")))
+                  (list '(name . "join:test")
+                    (cons 'kv (list '("order" "1") '("enabled" "on") '("strategy" "explicit_cross_reference")
+                                    '("from_set" "en") '("from_field" "cross_ref") (list "to_set" id)
+                                    '("to_field" "designation") '("require_unique" "on")
+                                    '("material_class_must_match" "on") '("allow_manual_fallback" "on")))))))
+        source '((raw_designation . "TEST-E") (raw_material_observations "TEST-E") (verified . T)
+                 (source_set_id . "en") (side . "EN") (material_class . "carbon")
+                 (component_path "TEST-PARENT" "TEST-CHILD") (parent_component . "TEST-PARENT") (child_component . "TEST-CHILD")
+                 (field_observations ("cross_ref" ((raw_fragments "TEST-US")))))
+        target (list '(raw_designation . "TEST-US") '(raw_material_observations "TEST-US") '(verified . T)
+                     (cons 'source_set_id id) (cons 'side us) '(material_class . "carbon"))
+        records (list source target)
+        rules '((sections ((name . "rule:test") (kv ("enabled" "on") ("priority" "1") ("source" "layer")
+                                                  ("match_type" "exact") ("pattern" "TEST-PLATE") ("category" "PLATES")))))
+        opts '(("uppercase" . T) ("trim" . T) ("collapse_whitespace" . T) ("unify_separators" . T)
+               ("fullwidth_to_ascii" . T) ("boundary_aware" . T) ("longest_match_first" . T) ("require_unique_counterpart" . T))
+        scan (list '(status . "ok") '(document "TEST-DOCUMENT" "TEST-TOKEN") '(scope . "ENTIRE_DRAWING")
+                   (list 'observations
+                     (list '(entity_type . "TEXT") '(handle . "TEST-1") '(layout . "Model") '(layer . "TEST-PLATE")
+                           '(document "TEST-DOCUMENT" "TEST-TOKEN")
+                           (cons 'raw_text (if (member direction '("ASTM_TO_EN" "ASME_TO_EN")) "TEST-US" "TEST-E"))))))
+  (MC:--m12-plan scan records schema nil rules opts direction "ALL" "ALL"))
+
+(defun MC:review-self-test (/ cases direction plan options state accepted finished changed blocked row decision result gate original)
+  (setq options '(("direction" . "EN_TO_ASTM") ("material" . "ALL") ("component" . "ALL")
+                  ("scope" . "ENTIRE_DRAWING") ("mode" . "REVIEW_ALL")))
+  (foreach direction '("EN_TO_ASTM" "ASTM_TO_EN" "EN_TO_ASME" "ASME_TO_EN")
+    (setq plan (MC:--m13-test-plan direction) options (MC:--assoc-set options "direction" direction)
+          state (MC:--m13-new plan options)
+          accepted (MC:--m13-transition state plan options "accept" 0)
+          finished (MC:--m13-transition accepted plan options "finish" 0))
+    (setq cases (cons (list direction (and (MC:review-valid-p finished plan options)
+                                         (MC:--ref-val finished 'synthetic_review_approved))) cases)))
+  (setq plan (MC:--m13-test-plan "EN_TO_ASTM") options (MC:--assoc-set options "direction" "EN_TO_ASTM")
+        state (MC:--m13-new plan options) original (vl-prin1-to-string (list plan options state))
+        accepted (MC:--m13-transition state plan options "accept" 0)
+        finished (MC:--m13-transition accepted plan options "finish" 0)
+        row (car (MC:--ref-val plan 'preview)))
+  (setq cases (cons (list "INVALID_OPTION" (not (MC:--m13-options-p (MC:--assoc-set options "direction" "BAD")))) cases))
+  (foreach direction '("STAINLESS" "CARBON" "ALL")
+    (setq cases (cons (list (strcat "MATERIAL_" direction) (MC:--m13-options-p (MC:--assoc-set options "material" direction))) cases)))
+  (foreach direction '("PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS" "ALL")
+    (setq cases (cons (list (strcat "COMPONENT_" direction) (MC:--m13-options-p (MC:--assoc-set options "component" direction))) cases)))
+  (setq cases (cons (list "DETAIL_RAW_AND_CONTEXT"
+    (and (member "Original: \"TEST-E\"" (MC:--m13-detail row))
+         (member "Proposed: \"TEST-US\"" (MC:--m13-detail row))
+         (member "Parent: \"TEST-PARENT\"" (MC:--m13-detail row))
+         (member "Match: \"AUTO\"" (MC:--m13-detail row)))) cases))
+  (setq result (MC:--m13-transition state plan options "skip" 0)
+        result (MC:--m13-transition result plan options "finish" 0))
+  (setq cases (cons (list "SKIP" (and (equal (MC:--ref-val result 'status) "reviewed")
+                                    (null (MC:--ref-val result 'synthetic_review_approved)))) cases))
+  (setq result (MC:--m13-transition accepted plan options "cancel" 0))
+  (setq cases (cons (list "CANCEL_CLEARS" (and (equal (MC:--ref-val result 'status) "cancelled")
+                    (null (MC:--ref-val result 'accepted_indices)) (null (MC:--ref-val result 'decisions)))) cases))
+  (setq changed (MC:--assoc-set plan 'preview (list (MC:--assoc-set row 'proposed_text "TEST-TAMPERED")))
+        result (MC:--m13-transition accepted changed options "finish" 0))
+  (setq cases (cons (list "MODIFIED_PLAN" (and (equal (MC:--ref-val result 'status) "invalidated")
+                                             (not (MC:review-valid-p finished changed options)))) cases))
+  (setq result (MC:--m13-transition accepted plan (MC:--assoc-set options "scope" "SELECTED_OBJECTS") "finish" 0))
+  (setq cases (cons (list "OPTIONS_INVALIDATE" (equal (MC:--ref-val result 'status) "invalidated")) cases))
+  (setq changed (MC:--assoc-set plan 'document '("OTHER" "TOKEN"))
+        result (MC:--m13-transition accepted changed options "finish" 0))
+  (setq cases (cons (list "STALE_DOCUMENT" (equal (MC:--ref-val result 'status) "invalidated")) cases))
+  (setq blocked (MC:--assoc-set plan 'preview (list (MC:--assoc-set row 'eligibility "blocked")))
+        result (MC:--m13-transition (MC:--m13-new blocked options) blocked options "accept" 0))
+  (setq cases (cons (list "BLOCKED_REJECTED" (equal (MC:--ref-val result 'errors) '("proposal_not_eligible"))) cases))
+  (setq result (MC:--m13-transition state plan options "accept" 9))
+  (setq cases (cons (list "INVALID_INDEX" (equal (MC:--ref-val result 'errors) '("proposal_not_eligible"))) cases))
+  (setq result (MC:--m13-transition state plan options "all" 0)
+        result (MC:--m13-transition result plan options "finish" 0))
+  (setq cases (cons (list "ALL_ELIGIBLE" (MC:review-valid-p result plan options)) cases))
+  (setq changed (MC:--assoc-set options "mode" "REVIEW_INDIVIDUALLY")
+        result (MC:--m13-transition (MC:--m13-new plan changed) plan changed "all" 0))
+  (setq cases (cons (list "INDIVIDUAL_NO_BULK" (equal (MC:--ref-val result 'errors) '("invalid_review_action"))) cases))
+  (setq changed (MC:--assoc-set plan 'preview nil)
+        result (MC:--m13-transition (MC:--m13-new changed options) changed options "finish" 0))
+  (setq cases (cons (list "EMPTY" (and (equal (MC:--ref-val result 'status) "empty")
+                                      (null (MC:--ref-val result 'synthetic_review_approved)))) cases))
+  (setq result (MC:--m13-transition state plan options "finish" 0))
+  (setq cases (cons (list "PENDING_NOT_APPROVED" (null (MC:--ref-val result 'synthetic_review_approved))) cases))
+  (setq cases (cons (list "INVALID_FILTERS"
+    (and (not (MC:--m13-options-p (MC:--assoc-set options "material" "UNKNOWN")))
+         (not (MC:--m13-options-p (MC:--assoc-set options "component" "UNCLASSIFIED"))))) cases))
+  (setq cases (cons (list "MALFORMED_OPTIONS" (not (MC:--m13-options-p 'bad))) cases))
+  (setq cases (cons (list "TABLE_NEVER_ACCEPTED"
+    (not (MC:--m13-eligible-p (MC:--assoc-set row 'observation
+             (MC:--assoc-set (MC:--ref-val row 'observation) 'entity_type "TABLE"))))) cases))
+  (setq changed (car (MC:--ref-val row 'occurrences)))
+  (setq changed (MC:--assoc-set changed 'matching (MC:--assoc-set (MC:--ref-val changed 'matching) 'status "AMBIGUOUS")))
+  (setq cases (cons (list "AMBIGUOUS_NEVER_ACCEPTED"
+    (not (MC:--m13-eligible-p (MC:--assoc-set row 'occurrences (list changed))))) cases))
+  (setq result (MC:--m13-transition (MC:--m13-new blocked options) blocked options "all" 0)
+        result (MC:--m13-transition result blocked options "finish" 0))
+  (setq cases (cons (list "ALL_BLOCKED_SKIPPED" (and (equal (MC:--ref-val result 'decisions) '("skip"))
+                    (null (MC:--ref-val result 'synthetic_review_approved)))) cases))
+  (setq cases (cons (list "TAMPERED_RECEIPT_REJECTED"
+    (not (MC:review-valid-p (MC:--assoc-set finished 'decisions '("skip")) plan options))) cases))
+  (setq cases (cons (list "INPUT_PRESERVED" (equal original (vl-prin1-to-string (list plan options state)))) cases))
+  (foreach gate '(confidential_production_authorized integrity_verified reference_processing_allowed
+                  reference_data_ready conversion_ready execution_authorized)
+    (setq cases (cons (list (strcat "GATE_" (vl-princ-to-string gate)) (equal (assoc gate finished) (cons gate nil))) cases)))
+  (mapcar '(lambda (x) (list (car x) (if (cadr x) 'PASS 'FAIL))) (reverse cases)))
+
+
 (defun MC:objectdbx-self-test ( / item result cases failures)
   (foreach item (MC:--dbx-files)
     (setq result (MC:objectdbx-synthetic-open (car item)))
@@ -6443,7 +6864,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M12 synthetic conversion planning")
+                            " - Stage 3.4 M13 synthetic preview and review")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -6559,5 +6980,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M12 synthetic conversion planning) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M13 synthetic preview and review) loaded. Command: MC")
 (princ)

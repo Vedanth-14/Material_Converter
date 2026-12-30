@@ -218,3 +218,90 @@ M12 SYNTHETIC CONVERSION PLANNING (implementation interface)
   (case-name expected actual PASS/FAIL).
   Compact native command:
   (progn (foreach r (MC:planning-self-test) (princ "\n") (prin1 r)) (princ))
+
+M13 PREVIEW, REVIEW AND SYNTHETIC RECEIPTS
+---------------------------------------
+  Public interfaces:
+  (MC:review-conversion approved-working-path records schema pairs)
+  (MC:review-valid-p receipt exact-plan exact-options)
+  (MC:review-self-test)
+
+  review-conversion opens MC_Main in Material_Converter.dcl using the current
+  synthetic session's project DCL path. Its inputs are the same original
+  reference records, validated schema and raw manual pairs used by M12.
+  It never substitutes the fictional self-test fixtures into graphical review.
+  It uses M11's exact approved working-drawing policy; a reference session
+  alone cannot authorize discovery. Selected-object prompting occurs only
+  after M11 validates the working document. Canceling selection never falls
+  back to the entire drawing.
+
+  Options are per-invocation string-key pairs:
+    direction: EN_TO_ASTM | ASTM_TO_EN | EN_TO_ASME | ASME_TO_EN
+    material: STAINLESS | CARBON | ALL
+    component: PLATES | FLANGES | FASTENERS | PIPES_BARS | FITTINGS | ALL
+    scope: ENTIRE_DRAWING | SELECTED_OBJECTS
+    mode: REVIEW_ALL | REVIEW_INDIVIDUALLY
+  Initial values come from the resolved M04 conversion settings. Existing
+  CONVERT_ALL maps to REVIEW_ALL for review purposes only. No runtime setting,
+  schema or session approval is modified. All five options are validated.
+
+  Build / refresh preview calls existing M11 discovery and M12 planning with
+  the chosen options and existing M08 matching settings, M09 pair input and
+  session M10 rules. Preview and detail lists show actual M12 values,
+  eligibility, source context, AUTO/MANUAL provenance, diagnostics and counts.
+  Detail text is escaped and wrapped for display; original values stay intact
+  in the plan. No hardcoded drawing data is used.
+
+  Accept proposal / Skip proposal change only that row's synthetic decision.
+  Previous / Next move the selection without deciding. Review-all mode also
+  offers Accept all eligible; blocked rows are skipped, never accepted.
+  Individual mode disables bulk acceptance. Finish requires every row to be
+  accepted or skipped. TABLE rows remain blocked, including their existing
+  unverified content-multiplicity limitation. Unclassified, unmatched,
+  ambiguous and unsupported rows have no UI override.
+  Options changes and refresh clear the previous plan and all decisions.
+
+  Finish rebuilds the plan through M11/M12 before issuing a receipt. The full
+  plan and options must equal the reviewed snapshot exactly. Changed document,
+  observations, evidence or options invalidate decisions and require a fresh
+  preview. A serialized equality snapshot is NOT a cryptographic signature,
+  tamper-resistant credential, or writer authorization. A receipt is historical
+  synthetic evidence only; it cannot make a later drawing snapshot current.
+
+  Receipt fields: status, plan, options, snapshot, decisions, errors,
+  accepted_indices (zero-based), synthetic_review_approved and nil operational
+  gates. Status may be reviewed, reviewing, empty, cancelled, invalidated,
+  blocked or error. Only reviewed receipts can contain accepted_indices;
+  synthetic_review_approved is T only when at least one eligible row was
+  accepted. All-skipped and empty reviews grant nothing. Cancel and exceptions
+  clear decisions/approval. DCL unload failure also discards any approval.
+  No receipt is cached in the session, so reset cannot retain an approval there.
+
+  review-valid-p checks exact plan/options equality, current eligibility and
+  the complete decision/receipt structure. It performs no drawing reads and
+  must not be mistaken for live drawing validation or execution authorization.
+  All operational gates, including conversion_ready and execution_authorized,
+  remain nil in every receipt. No M14 or M15 functionality exists.
+
+  Native in-memory regression (39 case rows):
+  ((lambda (/ row)
+     (foreach row (MC:review-self-test) (princ "\n") (prin1 row))
+     (princ)))
+
+  Graphical smoke test: reload the LISP, initialize the accepted synthetic
+  session, and open the authorized disposable M11_Discovery_Test.dwg. Call:
+  (setq review (MC:review-conversion
+    "E:/vedanth/PI-TEST/LISP/Material_Converter/Tests/Synthetic_Data/Working_Drawings/M11_Discovery_Test.dwg"
+    nil (MC:--session-cfg MC:*session* 'schema) nil))
+  This deliberately supplies no reference records or manual pairs; actual
+  drawing observations display blocked/unmatched rather than invented matches.
+  For eligible review, replace those two nil arguments with your existing
+  accepted M12 reference-record list and raw pair rows. Never mark real-looking
+  M07 candidates verified to enable acceptance. The existing schema must still
+  be appropriate for the supplied records.
+
+  Native UI checks: Build preview; inspect counts/details; change an option and
+  verify decisions clear; try Previous/Next and Skip; verify blocked Accept is
+  disabled; Cancel and verify nil approval. Check DBMOD before/after. Native
+  DCL appearance, selection interaction and real loading/cleanup must be tested
+  in AutoCAD; development DCL simulations are not native verification.
