@@ -3,7 +3,7 @@
 # TEST-ONLY NONCONFIDENTIAL FIXTURE - NOT PRODUCTION DATA
 # data_class = production is used EXCLUSIVELY for format compatibility with the
 # strict M02/M03 validators. It grants no production authorization.
-# Empty rule set: every object resolves to UNCLASSIFIED.
+# One exact fictional M13 integration rule; other objects remain UNCLASSIFIED.
 # =============================================================================
 
 [meta]
@@ -12,8 +12,19 @@ data_class = production
 default_category = UNCLASSIFIED
 conflict_policy = unclassified_on_conflict
 categories = PLATES, FLANGES, FASTENERS, PIPES_BARS, FITTINGS
-description = TEST-ONLY empty component rules fixture. No classification records.
+description = TEST-ONLY component rules fixture with one fictional M13 layer rule.
 
 # =============================================================================
-# END OF component_rules.txt (validation fixture) - no rules
+# Exact fictional layer classification for the M13 integration fixture.
+# This remains synthetic validation data and grants no conversion authorization.
+[rule:syn_m13_plate]
+enabled = on
+priority = 210
+source = layer
+match_type = exact
+pattern = TEST-M13-PLATE
+category = PLATES
+description = Fictional M13 working-drawing layer for synthetic UI integration only.
+
+# END OF component_rules.txt (validation fixture)
 # =============================================================================
