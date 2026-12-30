@@ -2,7 +2,7 @@
 ;;; Material_Converter.lsp
 ;;; Material Standard Converter - AutoCAD 2026 (AutoLISP + DCL)
 ;;; ----------------------------------------------------------------------------
-;;; STAGE 3.4 - M00-M11 foundation and synthetic reference inspection.
+;;; STAGE 3.4 - M00-M12 foundation and synthetic reference inspection.
 ;;;   M00 Minimal session controller, session state and event buffer
 ;;;   M01 Project-root discovery, path resolution and authorization gates
 ;;;   M02 Strict configuration parser and raw configuration loading
@@ -19,6 +19,7 @@
 ;;;   M10 In-memory component rule classification
 ;;;
 ;;;   M11 Read-only discovery in an explicitly approved synthetic working drawing
+;;;   M12 Synthetic conversion previews; no approval or execution authorization
 ;;;
 ;;; Conventions (fixed from Stage 1):
 ;;;   - Single file, sectioned, namespace prefix MC:, private helpers MC:--
@@ -38,8 +39,7 @@
 ;;;   production authorization remain unresolved and false.
 ;;;
 ;;; NOT implemented in this stage (do not expect these to exist yet):
-;;;   production reference access, planning
-;;;   (M12), DCL dialogs (M13), writers (M14), transactions (M15),
+;;;   production reference access, DCL dialogs (M13), writers (M14), transactions (M15),
 ;;;   reporting (M16), cleanup (M17), synthetic record adapter (M18).
 ;;;   M06 opens only digest-checked synthetic inputs. Production reference
 ;;;   processing and drawing conversion remain unauthorized and disabled.
@@ -5051,6 +5051,319 @@
     (setq checks (cons (list gate (equal (assoc gate run) (cons gate nil))) checks)))
   (mapcar '(lambda (x) (list (car x) (if (cadr x) 'PASS 'FAIL))) checks))
 
+;;; M12 - synthetic preview only. Positions are zero-based RAW string offsets.
+(defun MC:--m12-view (raw / i ch out ok)
+  (setq i 1 ok T out "")
+  (if (not (MC:--str-p raw)) (setq ok nil)
+    (while (and ok (<= i (strlen raw)))
+      (setq ch (substr raw i 1))
+      (cond ((equal ch "\\")
+             (if (equal (substr raw i 2) "\\P") (setq out (strcat out "  ") i (1+ i))
+               (setq ok nil)))
+            ((member ch '("{" "}" "%")) (setq ok nil))
+            (T (setq out (strcat out ch))))
+      (setq i (1+ i))))
+  (if ok out))
+
+(defun MC:--m12-source (match)
+  (MC:--ref-val (MC:--ref-val (MC:--ref-val match 'automatic) 'source) 'record))
+
+(defun MC:--m12-target (match / item rec)
+  (cond
+    ((equal (MC:--ref-val match 'status) "AUTO")
+     (setq item (car (MC:--ref-val (MC:--ref-val match 'automatic) 'evidence))
+           rec (MC:--ref-val (MC:--ref-val item 'counterpart) 'record)))
+    ((and (equal (MC:--ref-val match 'status) "MANUAL") (= (length (MC:--ref-val match 'manual)) 1))
+     (setq item (car (MC:--ref-val match 'manual)))
+     (if (and (MC:--ref-val item 'eligible) (not (MC:--ref-val item 'free_text_override))
+              (= (length (MC:--ref-val item 'counterparts)) 1))
+       (setq rec (MC:--ref-val (car (MC:--ref-val item 'counterparts)) 'record)))))
+  (if (eq (MC:--ref-val rec 'verified) T) (MC:--ref-val rec 'raw_designation)))
+
+(defun MC:--m12-spans (view matches opts / match raw start pos found hits keys normalized before after)
+  (foreach match matches
+    (setq raw (MC:--ref-val (MC:--m12-source match) 'raw_designation) start 0)
+    (if (and (MC:--str-p raw) (> (strlen raw) 0))
+      (progn
+        (if (not (member raw keys)) (setq keys (cons raw keys)))
+        (while (setq pos (vl-string-search raw view start))
+          (setq before (if (= pos 0) "" (substr view pos 1))
+                after (substr view (+ pos (strlen raw) 1) 1))
+          (if (and (or (not (MC:--ref-val opts "boundary_aware"))
+                       (and (not (MC:--m08-word before)) (not (MC:--m08-word after))))
+                   (not (member before '("+" "/" "-" "." "_")))
+                   (not (member after '("+" "/" "-" "." "_"))))
+            (setq hits (cons (list pos (strlen raw) match) hits)))
+          (setq start (1+ pos))))))
+  ;; Discovery of a normalized-only spelling blocks the complete observation.
+  ;; Only compare occurrence counts here; normalized offsets are never reused.
+  (setq normalized (MC:--m08-find view keys opts))
+  (list (cons 'hits (reverse hits))
+        (cons 'normalized_count (length normalized))))
+
+(defun MC:--m12-identity (obs doc / kind)
+  (setq kind (if (MC:--session-alist-p obs) (MC:--ref-val obs 'entity_type)))
+  (and (MC:--session-alist-p obs) (equal doc (MC:--ref-val obs 'document))
+       (MC:--str-p (MC:--ref-val obs 'handle)) (/= (MC:--ref-val obs 'handle) "")
+       (MC:--str-p (MC:--ref-val obs 'layout)) (/= (MC:--ref-val obs 'layout) "")
+       (MC:--str-p (MC:--ref-val obs 'layer)) (MC:--str-p (MC:--ref-val obs 'raw_text))
+       (member kind '("TEXT" "MTEXT" "ATTRIB" "TABLE"))
+       (if (equal kind "ATTRIB")
+         (and (MC:--str-p (MC:--ref-val obs 'owner_insert_handle))
+              (/= (MC:--ref-val obs 'owner_insert_handle) "") (MC:--str-p (MC:--ref-val obs 'attribute_tag))
+              (/= (MC:--ref-val obs 'attribute_tag) "")
+              (not (equal (MC:--ref-val obs 'handle) (MC:--ref-val obs 'owner_insert_handle)))
+              (MC:--m10-map-ok (MC:--ref-val obs 'attributes))
+              (equal (MC:--m10-get (MC:--ref-val obs 'attributes) (MC:--ref-val obs 'attribute_tag))
+                     (MC:--ref-val obs 'raw_text))) T)))
+
+(defun MC:--m12-preview (obs doc matches rules schema opts direction mat-filter cat-filter / raw view analysis hits hit other
+                           kept order index ordered previous reason proposed cursor target src classification category cls
+                           evidence field fields field-text co categories classes match)
+  (setq raw (if (MC:--session-alist-p obs) (MC:--ref-val obs 'raw_text)))
+  (cond
+    ((not (MC:--m12-identity obs doc)) (setq reason "stale_malformed_or_unsupported_observation"))
+    ((and (equal (MC:--ref-val obs 'entity_type) "TABLE")
+          (not (and (eq (MC:--ref-val obs 'content_multiplicity_verified) T)
+                    (eq (MC:--ref-val obs 'write_eligible) T))))
+     (setq reason "table_write_eligibility_unverified"))
+    ((null (setq view (MC:--m12-view raw))) (setq reason "unsupported_formatting"))
+    (T
+     (setq analysis (MC:--m12-spans view matches opts) hits (MC:--ref-val analysis 'hits))
+     (foreach hit hits
+       (setq previous nil)
+       (if (MC:--ref-val opts "longest_match_first")
+         (foreach other hits
+           (if (and (= (car hit) (car other)) (< (cadr hit) (cadr other))) (setq previous T))))
+       (if (not previous) (setq kept (cons hit kept))))
+     (cond ((null hits) (setq reason (if (> (MC:--ref-val analysis 'normalized_count) 0) "raw_span_unresolved" "unmatched")))
+           ((/= (length kept) (MC:--ref-val analysis 'normalized_count)) (setq reason "uncertain_or_duplicate_occurrences")))
+     ;; Sort indices, keeping duplicate evidence for explicit overlap rejection.
+     (setq index 0)
+     (repeat (length kept) (setq order (cons index order) index (1+ index)))
+     (setq order (vl-sort order '(lambda (a b)
+       (if (= (car (nth a kept)) (car (nth b kept))) (< a b)
+         (< (car (nth a kept)) (car (nth b kept)))))))
+     (foreach index order (setq ordered (cons (nth index kept) ordered)))
+     (setq ordered (reverse ordered) cursor 0 proposed "")
+     (foreach hit ordered
+       (setq match (nth 2 hit) src (MC:--m12-source match) target (MC:--m12-target match)
+             cls (MC:--ref-val src 'material_class) fields nil)
+       (foreach field (MC:--ref-val src 'field_observations)
+         (if (= (length (cdr field)) 1)
+           (progn
+             (setq field-text (MC:--ref-val (cadr field) 'raw_text))
+             (if (and (not (MC:--str-p field-text))
+                      (= (length (MC:--ref-val (cadr field) 'raw_fragments)) 1))
+               (setq field-text (car (MC:--ref-val (cadr field) 'raw_fragments))))
+             (if (MC:--str-p field-text) (setq fields (cons (cons (car field) field-text) fields))))))
+       (setq co (MC:--assoc-set (MC:--assoc-set obs 'source_set_id (MC:--ref-val src 'source_set_id))
+                                'table_fields fields)
+             classification (MC:--m10-classify co rules schema)
+             category (MC:--ref-val classification 'category)
+             categories (cons category categories) classes (cons cls classes)
+             evidence (cons (list (cons 'raw_start (car hit)) (cons 'raw_length (cadr hit))
+                                   (cons 'matching match) (cons 'classification classification)
+                                   (cons 'replacement target)) evidence))
+       (cond ((< (car hit) cursor) (setq reason "overlapping_occurrences"))
+             ((not (equal (substr raw (1+ (car hit)) (cadr hit)) (MC:--ref-val src 'raw_designation)))
+              (setq reason "raw_span_unresolved"))
+             ((not (eq (MC:--ref-val src 'verified) T)) (setq reason "unverified_source"))
+             ((not (member (MC:--ref-val match 'status) '("AUTO" "MANUAL"))) (setq reason "ambiguous_or_unmatched"))
+             ((not (and (MC:--str-p target) (> (strlen target) 0)
+                        (equal target (MC:--m12-view target)))) (setq reason "counterpart_requires_review"))
+             ((equal category "UNCLASSIFIED") (setq reason "unclassified_requires_explicit_review"))
+             ((not (member cls '("carbon" "stainless"))) (setq reason "unknown_material_class"))
+             ((and (/= mat-filter "ALL") (/= mat-filter (strcase cls))) (setq reason "material_filter"))
+             ((and (/= cat-filter "ALL") (/= cat-filter category)) (setq reason "component_filter")))
+       (if (and (null reason) (>= (car hit) cursor))
+         (setq proposed (strcat proposed (if (> (car hit) cursor) (substr raw (1+ cursor) (- (car hit) cursor)) "") target)))
+       (if (and (> (car hit) cursor)
+                (or (vl-string-search "+" (substr view (1+ cursor) (- (car hit) cursor)))
+                    (vl-string-search "/" (substr view (1+ cursor) (- (car hit) cursor)))))
+         (setq reason "compound_context_unresolved"))
+       (setq cursor (+ (car hit) (cadr hit))))
+     (if (or (vl-string-search "+" (substr view (1+ cursor)))
+             (vl-string-search "/" (substr view (1+ cursor))))
+       (setq reason "compound_context_unresolved"))
+     (if (null reason) (setq proposed (strcat proposed (substr raw (1+ cursor)))))))
+  (list (cons 'observation obs) (cons 'original_raw_text raw) (cons 'proposed_text (if (null reason) proposed))
+        (cons 'component_categories (reverse categories)) (cons 'material_classes (reverse classes))
+        (cons 'direction direction) (cons 'eligibility (if reason "blocked" "preview_only"))
+        (cons 'reason reason) (cons 'occurrences (reverse evidence))
+        (cons 'write_eligible nil) (cons 'execution_authorized nil)))
+
+(defun MC:--m12-plan (scan records schema pairs rules opts direction mat-filter cat-filter / automatic merged errors previews obs ids id doc)
+  (setq doc (MC:--ref-val scan 'document))
+  (if (not (and opts (equal (MC:--ref-val scan 'status) "ok") doc
+                (member (MC:--ref-val scan 'scope) '("ENTIRE_DRAWING" "SELECTED_OBJECTS"))
+                (MC:--proper-list-p (MC:--ref-val scan 'observations))
+                (member mat-filter '("ALL" "CARBON" "STAINLESS"))
+                (member cat-filter '("ALL" "PLATES" "FLANGES" "FASTENERS" "PIPES_BARS" "FITTINGS"))))
+    (setq errors '("invalid_scan_settings_or_filters"))
+    (progn
+      (setq automatic (MC:--m08-run records schema direction opts)
+            merged (MC:--m09-run automatic pairs schema opts))
+      (if (not (equal (MC:--ref-val merged 'status) "ok")) (setq errors (MC:--ref-val merged 'errors)))
+      (foreach obs (MC:--ref-val scan 'observations)
+        (if (not (MC:--session-alist-p obs)) (setq errors (cons "malformed_observation" errors)))
+        (setq id (if (MC:--session-alist-p obs)
+                   (list (MC:--ref-val obs 'handle) (MC:--ref-val obs 'row) (MC:--ref-val obs 'column))))
+        (if (member id ids) (setq errors (cons "duplicate_observation_identity" errors)))
+        (setq ids (cons id ids)))))
+  (if (null errors)
+    (foreach obs (MC:--ref-val scan 'observations)
+      (setq previews (cons (MC:--m12-preview obs doc (MC:--ref-val merged 'matches) rules schema opts
+                                            direction mat-filter cat-filter) previews))))
+  (list (cons 'status (if errors "error" "preview")) (cons 'document doc) (cons 'scope (MC:--ref-val scan 'scope))
+        (cons 'direction direction) (cons 'preview (reverse previews)) (cons 'errors errors)
+        (cons 'matching merged) (cons 'discovery scan)
+        (cons 'confidential_production_authorized nil) (cons 'integrity_verified nil)
+        (cons 'reference_processing_allowed nil) (cons 'reference_data_ready nil)
+        (cons 'conversion_ready nil) (cons 'execution_authorized nil)))
+
+;;; Fresh M11 observation and end-of-plan document check. No stale scan input API.
+(defun MC:conversion-plan (approved scope selection records schema pairs / scan result opts setting)
+  (setq scan (MC:discover-active approved scope selection) opts (MC:--m08-settings))
+  (foreach setting '("matching/allow_ambiguous_autoconvert" "matching/allow_unmatched_autoconvert")
+    (if (not (equal (MC:--m11-setting setting) "off")) (setq opts nil)))
+  (setq result (vl-catch-all-apply 'MC:--m12-plan
+    (list scan records schema pairs (MC:--session-cfg MC:*session* 'component_rules) opts
+          (MC:--m11-setting "conversion/default_direction") (MC:--m11-setting "conversion/default_material_category")
+          (MC:--m11-setting "conversion/default_component_category"))))
+  (if (vl-catch-all-error-p result)
+    (setq result (list '(status . "error") (cons 'errors (list (MC:--exception-message "M12" result)))
+                       '(preview) (cons 'discovery scan) '(confidential_production_authorized)
+                       '(integrity_verified) '(reference_processing_allowed) '(reference_data_ready)
+                       '(conversion_ready) '(execution_authorized))))
+  (if (equal (MC:--ref-val scan 'status) "ok")
+    (progn
+      (setq setting (vl-catch-all-apply 'MC:--m11-active-id (list (car (MC:--ref-val scan 'document)))))
+      (if (or (vl-catch-all-error-p setting) (null setting)
+              (not (equal (MC:--ref-val scan 'document) setting)))
+        (setq result (MC:--assoc-set (MC:--assoc-set (MC:--assoc-set result 'status "error") 'preview nil)
+                      'errors (cons "active_document_changed_or_unavailable" (MC:--ref-val result 'errors)))))))
+  result)
+
+
+;;; Deterministic in-memory integration fixtures; no session bootstrap or drawing access.
+(defun MC:--m12-test-case (tag / us usid direction en dst alt schema sections cols join records pairs opts rules
+                               obs scan result preview expected actual raw target mf cf original gate pass field)
+  (setq us (if (member tag '("EN_TO_ASME" "ASME_TO_EN")) "ASME" "ASTM")
+        usid (MC:--lower us)
+        direction (if (member tag '("EN_TO_ASME" "ASTM_TO_EN" "ASME_TO_EN")) tag "EN_TO_ASTM")
+        cols '(("column_mode" "index") ("designation" "1") ("cross_ref" "2"))
+        sections (list '((name . "meta") (kv ("data_class" "synthetic") ("status" "test_only")))
+                       '((name . "reference_set:en") (kv ("enabled" "on") ("side" "EN") ("material_class" "carbon")))
+                       (list (cons 'name (strcat "reference_set:" usid))
+                             (cons 'kv (list '("enabled" "on") (list "side" us) '("material_class" "carbon"))))
+                       (list '(name . "columns:en") (cons 'kv cols))
+                       (list (cons 'name (strcat "columns:" usid)) (cons 'kv cols))
+                       '((name . "manual_pairing") (kv ("enabled" "on") ("allow_free_text_override" "off")
+                                                     ("conflict_policy" "flag"))))
+        join (list '(name . "join:test")
+                   (cons 'kv (list '("order" "1") '("enabled" "on") '("strategy" "explicit_cross_reference")
+                                   '("from_set" "en") '("from_field" "cross_ref") (list "to_set" usid)
+                                   '("to_field" "designation") '("require_unique" "on")
+                                   '("material_class_must_match" "on") '("allow_manual_fallback" "on"))))
+        schema (list '(status . "ok") (cons 'sections (cons join sections)))
+        en '((raw_designation . "TEST-E") (raw_material_observations "TEST-E")
+             (verified . T) (source_set_id . "en") (side . "EN") (material_class . "carbon")
+             (field_observations ("cross_ref" ((raw_fragments "TEST-A")))))
+        dst (list '(raw_designation . "TEST-A") '(raw_material_observations "TEST-A") '(verified . T)
+                  (cons 'source_set_id usid) (cons 'side us) '(material_class . "carbon"))
+        alt (MC:--assoc-set (MC:--assoc-set dst 'raw_designation "TEST-B") 'raw_material_observations '("TEST-B"))
+        opts '(("uppercase" . T) ("trim" . T) ("collapse_whitespace" . T) ("unify_separators" . T)
+               ("fullwidth_to_ascii" . T) ("boundary_aware" . T) ("longest_match_first" . T)
+               ("require_unique_counterpart" . T))
+        rules '((sections ((name . "rule:test") (kv ("enabled" "on") ("priority" "1") ("source" "layer")
+                                                  ("match_type" "exact") ("pattern" "TEST-PLATE") ("category" "PLATES")))))
+        raw (if (member direction '("ASTM_TO_EN" "ASME_TO_EN")) "TEST-A" "TEST-E")
+        target (if (equal raw "TEST-A") "TEST-E" "TEST-A")
+        mf "ALL" cf "ALL" expected target)
+  (if (equal tag "manual") (setq en (MC:--assoc-set en 'field_observations nil)))
+  (if (member tag '("manual" "agree" "conflict"))
+    (setq pairs (list (list (list "MP-TEST-1" "TEST-E" (if (equal tag "conflict") "TEST-B" "TEST-A")
+                                 "carbon" "active" "en" usid "2026-01-01 00:00:00" "2026-01-01 00:00:00" "fictional") 1))))
+  (setq records (list en dst alt))
+  (cond
+    ((equal tag "unmatched") (setq records (list en) expected "ambiguous_or_unmatched"))
+    ((equal tag "ambiguous") (setq records (cons dst records) expected "ambiguous_or_unmatched"))
+    ((equal tag "conflict") (setq expected "ambiguous_or_unmatched"))
+    ((equal tag "unverified") (setq records (cons (MC:--assoc-set en 'verified nil) (cdr records)) expected "unverified_source"))
+    ((equal tag "material_filter") (setq mf "STAINLESS" expected "material_filter"))
+    ((equal tag "component_filter") (setq cf "FLANGES" expected "component_filter"))
+    ((equal tag "multiple") (setq raw "TEST-E; TEST-E" expected "TEST-A; TEST-A"))
+    ((equal tag "offset") (setq raw "  TEST-E  " expected "  TEST-A  "))
+    ((equal tag "normalized_only") (setq raw "test-e" expected "raw_span_unresolved"))
+    ((equal tag "mixed_spelling") (setq raw "TEST-E test-e" expected "uncertain_or_duplicate_occurrences"))
+    ((equal tag "mtext") (setq raw "TEST-E\\PTEST-E" expected "TEST-A\\PTEST-A"))
+    ((equal tag "formatting") (setq raw "{\\C1;TEST-E}" expected "unsupported_formatting"))
+    ((equal tag "format_span")
+     (setq raw "TEST-E\\PTEST-X" expected "raw_span_unresolved"
+           records (list (MC:--assoc-set (MC:--assoc-set en 'raw_designation "TEST-E  TEST-X")
+                                         'raw_material_observations '("TEST-E  TEST-X")) dst alt)))
+    ((equal tag "compound") (setq raw "TEST-E + TEST-UNKNOWN" expected "compound_context_unresolved"))
+    ((equal tag "prefix") (setq raw "TEST-E123" expected "unmatched"))
+    ((equal tag "overlap")
+     (setq raw "TEST-E TEST-X" expected "overlapping_occurrences"
+           records (append records
+             (list (MC:--assoc-set (MC:--assoc-set en 'raw_designation "TEST-E TEST-X")
+                                     'raw_material_observations '("TEST-E TEST-X"))
+                   (MC:--assoc-set (MC:--assoc-set en 'raw_designation "TEST-X")
+                                     'raw_material_observations '("TEST-X"))))))
+    ((equal tag "blank") (setq raw "" expected "unmatched")))
+  (setq obs (list '(entity_type . "TEXT") '(handle . "TEST-1") '(layer . "TEST-PLATE")
+                  '(layout . "Model") '(document "TEST-DOCUMENT" "TEST-TOKEN") (cons 'raw_text raw)))
+  (cond
+    ((member tag '("mtext" "formatting" "format_span")) (setq obs (MC:--assoc-set obs 'entity_type "MTEXT")))
+    ((equal tag "attribute")
+     (setq obs (append (list '(owner_insert_handle . "TEST-OWNER") '(attribute_tag . "MATERIAL")
+                            '(block_name . "TEST-BLOCK") (list 'attributes (cons "MATERIAL" raw)))
+                      (MC:--assoc-set obs 'entity_type "ATTRIB"))))
+    ((equal tag "bad_attribute") (setq obs (MC:--assoc-set obs 'entity_type "ATTRIB") expected "stale_malformed_or_unsupported_observation"))
+    ((equal tag "table") (setq obs (append '((row . 2) (column . 0) (cell_range 2 0 3 0)
+                                           (content_multiplicity_verified) (write_eligible))
+                                          (MC:--assoc-set obs 'entity_type "TABLE"))
+                              expected "table_write_eligibility_unverified"))
+    ((equal tag "unclassified") (setq obs (MC:--assoc-set obs 'layer "TEST-UNKNOWN") expected "unclassified_requires_explicit_review"))
+    ((equal tag "stale") (setq obs (MC:--assoc-set obs 'document '("OTHER" "TOKEN")) expected "stale_malformed_or_unsupported_observation"))
+    ((equal tag "malformed") (setq obs 'bad expected "malformed_observation"))
+    ((equal tag "unsupported") (setq obs (MC:--assoc-set obs 'entity_type "INSERT") expected "stale_malformed_or_unsupported_observation")))
+  (setq scan (list '(status . "ok") '(document "TEST-DOCUMENT" "TEST-TOKEN")
+                   (cons 'scope (if (equal tag "selected") "SELECTED_OBJECTS" "ENTIRE_DRAWING"))
+                   (cons 'observations (if (equal tag "duplicate_identity") (list obs obs) (list obs)))))
+  (if (equal tag "duplicate_identity") (setq expected "duplicate_observation_identity"))
+  (if (equal tag "incomplete") (setq scan (MC:--assoc-set scan 'status "incomplete") expected "invalid_scan_settings_or_filters"))
+  (setq original (vl-prin1-to-string (list scan records schema pairs rules opts))
+        result (MC:--m12-plan scan records schema pairs rules opts direction mf cf)
+        preview (car (MC:--ref-val result 'preview))
+        actual (cond ((MC:--ref-val result 'errors) (car (MC:--ref-val result 'errors)))
+                     ((MC:--ref-val preview 'reason) (MC:--ref-val preview 'reason))
+                     (T (MC:--ref-val preview 'proposed_text)))
+        pass (and (equal actual expected)
+                  (equal original (vl-prin1-to-string (list scan records schema pairs rules opts)))
+                  (if preview (and (equal obs (MC:--ref-val preview 'observation))
+                                   (equal raw (MC:--ref-val preview 'original_raw_text))
+                                   (null (MC:--ref-val preview 'write_eligible))) T)))
+  (if (member tag '("manual" "agree"))
+    (if (not (equal (MC:--ref-val (MC:--ref-val (car (MC:--ref-val preview 'occurrences)) 'matching) 'status)
+                    (if (equal tag "manual") "MANUAL" "AUTO"))) (setq pass nil)))
+  (foreach gate '(confidential_production_authorized integrity_verified reference_processing_allowed
+                  reference_data_ready conversion_ready execution_authorized)
+    (if (not (equal (assoc gate result) (cons gate nil))) (setq pass nil)))
+  (list tag expected actual (if pass 'PASS 'FAIL)))
+
+(defun MC:planning-self-test (/ tag results)
+  (foreach tag '("EN_TO_ASTM" "EN_TO_ASME" "ASTM_TO_EN" "ASME_TO_EN" "manual" "agree" "conflict"
+                 "unmatched" "ambiguous" "unverified" "material_filter" "component_filter"
+                 "multiple" "offset" "normalized_only" "mixed_spelling" "mtext" "formatting" "format_span"
+                 "compound" "prefix" "overlap" "blank" "attribute" "bad_attribute" "table"
+                 "unclassified" "stale" "malformed" "unsupported" "selected" "duplicate_identity" "incomplete")
+    (setq results (cons (MC:--m12-test-case tag) results)))
+  (reverse results))
+
+
 (defun MC:objectdbx-self-test ( / item result cases failures)
   (foreach item (MC:--dbx-files)
     (setq result (MC:objectdbx-synthetic-open (car item)))
@@ -6130,7 +6443,7 @@
   (setq paths (cdr (assoc 'paths sess)))
   (setq lines nil)
   (setq lines (cons (strcat "Material Standard Converter " (cdr (assoc 'version sess))
-                            " - Stage 3.4 M11 synthetic working-drawing discovery")
+                            " - Stage 3.4 M12 synthetic conversion planning")
                     lines))
   (setq lines (cons (strcat "Project root : "
                             (if (cdr (assoc 'root sess))
@@ -6246,5 +6559,5 @@
   (princ)
 )
 
-(princ "\nMaterial_Converter Stage 3.4 (M11 synthetic working-drawing discovery) loaded. Command: MC")
+(princ "\nMaterial_Converter Stage 3.4 (M12 synthetic conversion planning) loaded. Command: MC")
 (princ)

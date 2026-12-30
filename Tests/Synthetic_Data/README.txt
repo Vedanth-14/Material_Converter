@@ -153,3 +153,68 @@ RULES FOR SYNTHETIC FILES
   - The application refuses to load synthetic files as production files and
     vice versa.
 ================================================================================
+
+M12 SYNTHETIC CONVERSION PLANNING (implementation interface)
+----------------------------------------------------------
+  (MC:conversion-plan approved-working-path scope selection records schema pairs)
+
+  This read-only entry obtains a fresh M11 discovery result. Approval is the
+  same exact synthetic working-drawing path required by MC:discover-active;
+  a synthetic reference session does not approve the active drawing. Scope is
+  nil (resolved default), "ENTIRE_DRAWING" or "SELECTED_OBJECTS"; selection has
+  M11's existing contract. A failed/incomplete scan produces no proposals.
+  The document identity is checked again after planning; a changed/unavailable
+  identity discards the preview. No stored discovery snapshot is accepted by
+  this public interface, and no approval or plan is cached in the session.
+
+  records and schema use the existing M08 input contract: original reference
+  observations and their validated synthetic schema. pairs uses M09's raw
+  (ten-field-list line-number) records. Matching is recomputed via M08 and
+  M09, including duplicate/conflict checks. M10 uses the session's validated
+  component rules. No reference record is promoted to verified by M12.
+  Actual mixed-standard M07 inspection candidates therefore remain ineligible.
+
+  M04 supplies conversion/default_direction, default_material_category,
+  default_component_category and the eight M08 settings. M11 applies default
+  scope and attribute settings. Unclassified observations always require
+  explicit review; include_unclassified alone cannot grant permission.
+  Free-text manual overrides are retained in evidence but require review,
+  since this planner requires a verified counterpart record.
+
+  Result: status ("preview" or "error"), document, scope, direction, preview,
+  errors, matching (complete M09/M08 evidence), discovery (original M11 result).
+  Exception results retain errors/discovery and an empty preview.
+  Each preview entry includes the original observation and original_raw_text,
+  proposed_text (nil if blocked), component_categories, material_classes,
+  direction, eligibility ("preview_only" or "blocked"), reason, occurrences.
+  Occurrences preserve matching/classification evidence and use zero-based
+  RAW string raw_start/raw_length values. Attribute handle, owner INSERT and
+  tag, TABLE range and all input provenance remain in observation.
+
+  Normalization supports comparison only. Replacement spans must be literal
+  matches against the original text, with applicable boundary/longest rules.
+  Normalized-only or uncertain occurrences block the whole observation.
+  Overlaps and duplicate occurrence evidence block the whole observation.
+  TEXT plain content and MTEXT plain content with paragraph controls (\\P)
+  are supported: controls and surrounding raw characters remain unchanged.
+  A span crossing a paragraph control is rejected even if the working view
+  resembles a literal match. Other backslash controls, braces and percent
+  escapes require review.
+  Unmatched compound separators outside approved spans also require review.
+  No prefix similarity or engineering equivalence is introduced.
+
+  TABLE multiplicity/write eligibility must be verified; current M11 TABLE
+  candidates are explicitly blocked with table_write_eligibility_unverified.
+  No M12 result establishes TABLE write eligibility. All plans and individual
+  previews have write/execution authorization nil. All operational integrity,
+  reference processing, reference data and conversion gates remain nil.
+  A preview is only a snapshot, not permission or an executable transaction.
+  Future execution modules would require fresh identity/content checks and
+  separate authorization; those modules are not implemented here.
+
+  (MC:planning-self-test) runs 33 fictional TEST-* cases entirely in memory,
+  using actual M08/M09/M10 functions and M12 planning. No session initialization,
+  discovery, file access, or drawing mutation occurs. It returns rows:
+  (case-name expected actual PASS/FAIL).
+  Compact native command:
+  (progn (foreach r (MC:planning-self-test) (princ "\n") (prin1 r)) (princ))
