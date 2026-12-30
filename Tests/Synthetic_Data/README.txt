@@ -52,11 +52,26 @@ RULES FOR SYNTHETIC FILES
     release failure produces incomplete status. Inspect diagnostics before
     consuming results. No M10 classification or M12 planning occurs.
   - Observations preserve raw text, handle, layout and layer. TABLE indices
-    and inclusive cell_range (top,left,bottom,right) are zero-based; only the
-    anchor of a single-content text cell is emitted. ATTRIB observations carry
+    and inclusive cell_range (top,left,bottom,right) are zero-based. Merged
+    cells are inspected only at their top-left anchor. ATTRIB observations carry
     their own handle and layer plus owner_insert_handle, block_name, attribute_tag
     and the owning insert's editable attributes map. Table cells in a working
     drawing are not assumed to be matched reference-schema fields.
+  - ActiveX does not expose a table content count. M11 checks IsEmpty,
+    GetCellType and GetContentType, reads content index 0, then probes index 1
+    for diagnostics. A failing index-1 call cannot reliably distinguish one
+    content from a COM call failure, so M11 reports content_multiplicity_unverified
+    and blocks that cell. A successful index-1 read reports multiple_cell_contents.
+    Both diagnostics include TABLE handle and zero-based (row,column). This
+    preserves the single-content acceptance gate until a native diagnostic
+    establishes a reliable count method.
+  - Focused native probe after selecting the approved synthetic TABLE:
+    `(setq m11table (vlax-ename->vla-object (car (entsel "\\nSelect synthetic TABLE: "))))`
+    then evaluate `(list (vlax-invoke-method m11table 'IsEmpty 0 0)
+    (vlax-invoke-method m11table 'GetCellType 0 0)
+    (vlax-invoke-method m11table 'GetContentType 0 0)
+    (vlax-invoke-method m11table 'GetTextString 0 0 0)
+    (vl-catch-all-apply 'vlax-invoke-method (list m11table 'GetTextString 0 0 1)))`.
   - (MC:discovery-self-test approved-working-path) checks an operator-created
     fixture and returns compact PASS/FAIL rows. Use one TEXT M11-TEXT; a single
     MTEXT with paragraphs M11-FIRST and M11-LAST; a native TABLE with two

@@ -4793,31 +4793,66 @@
                                    (cons 'raw_text raw)) extra)
                  MC:--m11-rows (cons rec MC:--m11-rows)))))
 
-(defun MC:--m11-table (obj handle layer / nr nc r c merged top bottom left right contents)
+;;; ActiveX exposes IsEmpty, GetCellType, GetContentType and GetTextString.
+;;; It exposes no content-count method. Index 1 probing is diagnostic only:
+;;; ActiveX error does not reliably distinguish one content from call failure.
+(defun MC:--m11-table (obj handle layer / nr nc r c merged top bottom left right empty cell-type content-type
+                         first second detail)
   (setq nr (vla-get-Rows obj) nc (vla-get-Columns obj) r 0)
   (repeat nr
     (setq c 0)
     (repeat nc
-      (setq merged (vla-IsMergedCell obj r c 'top 'bottom 'left 'right))
+      (setq top nil bottom nil left nil right nil)
+      (setq merged (vl-catch-all-apply 'vlax-invoke-method
+                       (list obj 'IsMergedCell r c 'top 'bottom 'left 'right)))
       (cond
+        ((vl-catch-all-error-p merged)
+         (MC:--m11-note 'error "table_merge_query_failed" handle MC:--m11-layout
+                        (list (list r c) (vl-catch-all-error-message merged))))
         ((eq merged :vlax-false) (setq top r bottom r left c right c))
         ((not (and (eq merged :vlax-true) (eq (type top) 'INT) (eq (type bottom) 'INT)
                    (eq (type left) 'INT) (eq (type right) 'INT)
                    (<= 0 top r bottom) (< bottom nr) (<= 0 left c right) (< right nc)))
-         (setq top nil)
          (MC:--m11-note 'error "invalid_merge_range" handle MC:--m11-layout (list r c))))
       (if (and (equal top r) (equal left c))
-        (cond
-          ((/= (vla-GetCellType obj r c) 1)
-           (MC:--m11-note 'skip "non_text_cell" handle MC:--m11-layout (list r c)))
-          (T
-           (setq contents (MC:--ref-data (vlax-invoke-method obj 'GetNumberOfContents r c)))
-           (cond ((= contents 0) (MC:--m11-note 'skip "empty_cell" handle MC:--m11-layout (list r c)))
-                 ((/= contents 1) (MC:--m11-note 'skip "multiple_cell_contents" handle MC:--m11-layout (list r c)))
-                 (T (MC:--m11-emit "TABLE" handle layer (MC:--ref-data (vlax-invoke-method obj 'GetTextString r c 0))
-                      (list (cons 'row r) (cons 'column c) (cons 'cell_range (list top left bottom right)))))))))
+        (progn
+          (setq empty (vl-catch-all-apply 'vlax-invoke-method (list obj 'IsEmpty r c)))
+          (cond
+            ((vl-catch-all-error-p empty)
+             (MC:--m11-note 'error "table_empty_query_failed" handle MC:--m11-layout
+                            (list (list r c) (vl-catch-all-error-message empty))))
+            ((eq empty :vlax-true)
+             (MC:--m11-note 'skip "empty_cell" handle MC:--m11-layout (list r c)))
+            ((not (eq empty :vlax-false))
+             (MC:--m11-note 'error "invalid_empty_result" handle MC:--m11-layout (list r c)))
+            (T
+             (setq cell-type (vl-catch-all-apply 'vlax-invoke-method (list obj 'GetCellType r c))
+                   content-type (vl-catch-all-apply 'vlax-invoke-method (list obj 'GetContentType r c)))
+             (cond
+               ((or (vl-catch-all-error-p cell-type) (vl-catch-all-error-p content-type))
+                (MC:--m11-note 'error "table_type_query_failed" handle MC:--m11-layout
+                  (list (list r c) (if (vl-catch-all-error-p cell-type)
+                    (vl-catch-all-error-message cell-type) (vl-catch-all-error-message content-type)))))
+               ((or (/= cell-type 1) (/= content-type 1))
+                (MC:--m11-note 'skip "non_text_or_non_value_cell" handle MC:--m11-layout
+                               (list (list r c) cell-type content-type)))
+               (T
+                (setq first (vl-catch-all-apply 'vlax-invoke-method (list obj 'GetTextString r c 0)))
+                (if (vl-catch-all-error-p first)
+                  (MC:--m11-note 'error "table_text_query_failed" handle MC:--m11-layout
+                    (list (list r c) (vl-catch-all-error-message first)))
+                  (progn
+                    (setq second (vl-catch-all-apply 'vlax-invoke-method (list obj 'GetTextString r c 1))
+                          detail (if (vl-catch-all-error-p second)
+                            (vl-catch-all-error-message second) second))
+                    (MC:--m11-note 'error
+                      (if (vl-catch-all-error-p second) "content_multiplicity_unverified" "multiple_cell_contents")
+                      handle MC:--m11-layout
+                      (list (list r c) "GetTextString index 1 is diagnostic only; the ActiveX API does not expose a content count"
+                            detail))))))))))
       (setq c (1+ c)))
-    (setq r (1+ r))))
+    (setq r (1+ r)))
+)
 
 (defun MC:--m11-own-list (objects / obj)
   (foreach obj objects (setq MC:--m11-owned (cons obj MC:--m11-owned)))
@@ -4963,7 +4998,7 @@
 
 ;;; Native fixture diagnostic; selects one already discovered entity in memory.
 (defun MC:discovery-self-test (approved / run before checks rows row raw kind plain rich attr cell saved selected
-                                      denied gate forbidden constants empty unsupported)
+                                      denied gate forbidden constants empty unsupported table-blocked table-count diag)
   (setq before (getvar "DBMOD") run (MC:discover-active approved "ENTIRE_DRAWING" nil)
         rows (MC:--ref-val run 'observations) cell 0)
   (foreach row rows
@@ -4984,15 +5019,21 @@
     (setq raw (MC:--ref-val row 'reason))
     (cond ((equal raw "constant_attributes_skipped") (setq constants T))
           ((member raw '("empty_text" "empty_cell")) (setq empty T))
-          ((equal raw "unsupported_entity") (setq unsupported T))))
+          ((equal raw "unsupported_entity") (setq unsupported T))
+          ((equal raw "content_multiplicity_unverified")
+           (setq table-blocked T)
+           (if (and (MC:--str-p (MC:--ref-val row 'handle))
+                    (equal (car (MC:--ref-val row 'detail)) '(0 0)))
+             (setq diag T)))))
   (if (and plain (equal (MC:--ref-val run 'document) (MC:--m11-active-id (car (MC:--ref-val run 'document)))))
     (setq selected (MC:discover-active approved "SELECTED_OBJECTS"
                      (ssadd (handent (MC:--ref-val plain 'handle))))))
   (setq denied (MC:discover-active nil "ENTIRE_DRAWING" nil)
-        checks (list (list 'discovery (equal (MC:--ref-val run 'status) "ok"))
+        checks (list (list 'discovery (member (MC:--ref-val run 'status) '( "ok" "incomplete")))
                      (list 'text (if plain T)) (list 'mtext rich) (list 'editable_attribute attr)
                      (list 'constant_excluded (and constants (not forbidden)))
-                     (list 'merged_once (= cell 1)) (list 'empty_cell empty) (list 'unsupported unsupported)
+                     (list 'multiplicity_unverified (and table-blocked diag (null (vl-remove-if '(lambda (x) (equal (MC:--ref-val x 'entity_type) "TABLE")) rows))))
+                     (list 'empty_cell empty) (list 'unsupported unsupported)
                      (list 'selected_text (and plain (equal (MC:--ref-val selected 'observations) (list plain))))
                      (list 'approval_required (equal (MC:--ref-val denied 'status) "blocked"))
                      (list 'dbmod_preserved (= before (getvar "DBMOD")))))
